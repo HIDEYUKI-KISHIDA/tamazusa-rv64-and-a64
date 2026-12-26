@@ -37,7 +37,7 @@ extern int tk_ena_dsp(void);
 
 #define PAGE        4096UL
 #define SLOTS       32
-#define NVMA        64
+#define NVMA        256
 
 #define PROT_WRITE      2
 #define MAP_SHARED      0x01
@@ -61,12 +61,23 @@ extern int tk_ena_dsp(void);
 #define FK_NONE 0
 #define FK_TMP  1           /* メモリの上のファイル（/tmp・memfd）: 共有で写せる */
 #define FK_FILE 2           /* 読めるファイル（tar・/data）: 写し取りだけ */
+#define FK_FB   3           /* 画面 /dev/fb0: 共有で写す（自前の設計。画面のページを直接指す） */
+#define FK_FBX  4           /* 画面全体 /dev/fb1: 機器のページを共有で写す */
+extern void *rv_fbx_base(void);
+extern unsigned long rv_fbx_size(void);
+
+extern int rv_linux_map_device(struct rv_uproc *p, uintptr_t va, void *kpage, int writable);
+extern void *rv_fb_page(unsigned idx);
+extern unsigned long rv_fb_size(void);
+extern void rv_fb_map_inc(void);
+extern void rv_fb_map_dec(void);
 
 struct vma {
     uintptr_t lo, hi;       /* [lo, hi)。lo = 0 は空き */
     int tmp;                /* 中身のファイル（memfd・/tmp）の番号。無名は -1 */
     uint64_t off;           /* ファイルの何バイト目から */
     uint8_t shared, writable;
+    uint8_t fb;             /* 画面（/dev/fb0）を写している */
 };
 static struct vma vmas[SLOTS][NVMA];
 
@@ -90,6 +101,10 @@ static void vma_drop(struct vma *v)
 {
     if (v->tmp >= 0) {
         rv_tmp_unref(v->tmp);               /* 写している間はファイルを生かしておく */
+    }
+    if (v->fb) {
+        rv_fb_map_dec();
+        v->fb = 0;
     }
     v->lo = v->hi = 0;
     v->tmp = -1;
@@ -119,6 +134,9 @@ static void vma_cut(int s, uintptr_t lo, uintptr_t hi)
                 w->off = v->off + (hi - v->lo);
                 if (w->tmp >= 0) {
                     rv_tmp_ref(w->tmp);
+                }
+                if (w->fb) {
+                    rv_fb_map_inc();
                 }
             }
             v->hi = lo;
@@ -161,6 +179,7 @@ static long do_mmap(struct rv_uproc *p, uintptr_t addr, size_t len, long prot, l
         return -EINVAL;                     /* 場所の指定は、まだ受けない */
     }
     v = &tmpv;
+    v->fb = 0;
     if (flags & MAP_ANONYMOUS) {
         va = rv_linux_mmap_anon2(p, len, shared);
         if (va == 0) {
@@ -175,6 +194,77 @@ static long do_mmap(struct rv_uproc *p, uintptr_t addr, size_t len, long prot, l
         }
         if (acc == 1 || (shared && (prot & PROT_WRITE) && acc != 2)) {
             return -EACCES;                 /* 書くだけで開いた fd・読むだけの fd を書ける形で共有 */
+        }
+        if (kind == FK_FBX) {
+            /* /dev/fb1: 画面全体のメモリを、共有で写す（書いたものが、そのまま画面のバッファになる）。bfree_rv64 の実装に倣う */
+            uint8_t *base = rv_fbx_base();
+            size_t k, n = pages(len);
+            struct vma *w;
+            if (!shared || base == NULL || off + (uint64_t)n * PAGE > rv_fbx_size()) {
+                return -EINVAL;
+            }
+            w = vma_new(s);
+            if (w == NULL) {
+                return -ENOMEM;
+            }
+            va = rv_linux_mmap_reserve(p, len);
+            if (va == 0) {
+                return -ENOMEM;
+            }
+            tk_dis_dsp();
+            for (k = 0; k < n; k++) {
+                if (rv_linux_map_device(p, va + k * PAGE, base + off + k * PAGE, (prot & PROT_WRITE) != 0) != 0) {
+                    tk_ena_dsp();
+                    rv_linux_munmap(p, va, len);
+                    return -ENOMEM;
+                }
+            }
+            tk_ena_dsp();
+            w->lo = va;
+            w->hi = va + n * PAGE;
+            w->off = off;
+            w->tmp = -1;
+            w->shared = 1;
+            w->writable = (prot & PROT_WRITE) != 0;
+            w->fb = 0;
+            return (long)va;
+        }
+        if (kind == FK_FB) {
+            size_t k, n = pages(len);
+            struct vma *w;
+            if (!shared || off >= rv_fb_size()) {
+                return -EINVAL;             /* 画面は共有でだけ写せる */
+            }
+            w = vma_new(s);
+            if (w == NULL) {
+                return -ENOMEM;
+            }
+            va = rv_linux_mmap_reserve(p, len);
+            if (va == 0) {
+                return -ENOMEM;
+            }
+            tk_dis_dsp();
+            for (k = 0; k < n; k++) {
+                void *pg = rv_fb_page((unsigned)(off / PAGE + k));
+                if (pg == NULL) {
+                    break;                  /* 画面の終わりより先は写さない（触ると止まる） */
+                }
+                if (rv_linux_map_device(p, va + k * PAGE, pg, (prot & PROT_WRITE) != 0) != 0) {
+                    tk_ena_dsp();
+                    rv_linux_munmap(p, va, len);
+                    return -ENOMEM;
+                }
+            }
+            tk_ena_dsp();
+            rv_fb_map_inc();
+            w->lo = va;
+            w->hi = va + n * PAGE;
+            w->off = off;
+            w->tmp = -1;
+            w->shared = 1;
+            w->writable = (prot & PROT_WRITE) != 0;
+            w->fb = 1;
+            return (long)va;
         }
         if (shared && kind == FK_TMP) {
             if (off > rv_tmp_max_size()) {
@@ -254,6 +344,9 @@ static long do_mremap(struct rv_uproc *p, uintptr_t old, size_t olen, size_t nle
     }
     if (v == NULL) {
         return -EFAULT;                     /* 1 つの mmap の全体だけを扱う */
+    }
+    if (v->fb) {
+        return -EINVAL;                     /* 画面の写しは大きさを変えられない */
     }
     if (np <= op) {                         /* 縮める: 尻を外す */
         if (np < op) {
@@ -336,6 +429,9 @@ void rv_linux_mm_fork(int ps, int cs)
         vmas[cs][i] = vmas[ps][i];
         if (vmas[cs][i].lo != 0 && vmas[cs][i].tmp >= 0) {
             rv_tmp_ref(vmas[cs][i].tmp);
+        }
+        if (vmas[cs][i].lo != 0 && vmas[cs][i].fb) {
+            rv_fb_map_inc();
         }
     }
 }

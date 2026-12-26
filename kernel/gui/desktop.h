@@ -10,6 +10,9 @@
 
 void desktop_start(uint32_t *screen, uint32_t *app);   /* virtio_gpu.c の初期化のあと 1 回 */
 void desktop_app_damage(unsigned y0, unsigned y1);     /* /dev/fb0 の行 y0〜y1-1 が変わった */
+void desktop_splash_prepare(void);                     /* 画面の初期化の前に呼ぶ: デスクトップを組み立てずに始める */
+void desktop_splash(void);                             /* 起動画面（桜と Tamazusa）を出し、画面全体を外に渡した状態にする（PHONE の起動用） */
+void desktop_external(int on);                         /* 1: 画面全体を外（/dev/fb1 を開いたプログラム）に渡す。組み立てを止める。0: 戻す（全部を描き直す） */
 void desktop_pointer(int x, int y, int buttons);       /* USB のマウス・タブレット（画面全体の座標） */
 void rv_con_tap(char c);                               /* UART へ出た 1 文字（uart_virt.c から） */
 

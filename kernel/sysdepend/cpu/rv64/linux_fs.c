@@ -58,6 +58,15 @@ extern void rv_fb_geometry(unsigned *w, unsigned *h);
 extern volatile int rv_mouse_x, rv_mouse_y, rv_mouse_buttons;
 extern volatile unsigned rv_mouse_seq;
 extern int rv_usb_ptr_on(void);
+/* /dev/fb1: 画面全体を外のプログラムに渡す（virtio_gpu.c）。開いている fd の数（dup・fork も数える）が 0 になったらデスクトップに戻す */
+extern void *rv_fbx_base(void);
+extern unsigned long rv_fbx_size(void);
+extern void rv_fbx_geometry(unsigned *w, unsigned *h);
+extern void rv_fbx_acquire(void);
+extern void rv_fbx_release(void);
+extern long rv_fbx_flush(unsigned x, unsigned y, unsigned w, unsigned h);
+extern long rv_fbx_write(uint64_t off, uintptr_t ubuf, size_t len);
+static int fbx_refs;
 static int dsp_refs;                /* /dev/dsp を開いている fd の数（dup・fork も数える） */
 extern int  rv_linux_sig_interrupt(void);
 extern void rv_linux_signal_pgrp(int pgid, int sig);
@@ -195,7 +204,7 @@ extern int  tk_dly_tsk(unsigned long dlytim);
 #define SLOTS       32
 
 enum { FD_FREE = 0, FD_CONSOLE, FD_FILE, FD_DIR, FD_PIPE_R, FD_PIPE_W, FD_NULL, FD_ZERO, FD_RANDOM, FD_SOCK, FD_PTM, FD_PTS, FD_TMP, FD_TMPDIR, FD_DSP, FD_FB, FD_MOUSE, FD_IO, FD_BLK, FD_EXT, FD_EXTDIR,
-       FD_USOCK, FD_EPOLL, FD_EVENTFD, FD_TIMERFD, FD_INPUT, FD_IOLOG };
+       FD_USOCK, FD_EPOLL, FD_EVENTFD, FD_TIMERFD, FD_INPUT, FD_IOLOG, FD_TEL, FD_QSOCK, FD_FBX };
 
 extern int tk_dis_dsp(void);
 extern int tk_ena_dsp(void);
@@ -328,6 +337,8 @@ static void fd_ref(const struct lfd *d)
 {
     if (d->type == FD_DSP) {
         dsp_refs++;
+    } else if (d->type == FD_FBX) {
+        fbx_refs++;
     } else if (d->type == FD_TMP) {
         rv_tmp_ref(d->pipe);
     } else if (d->type == FD_EXT || d->type == FD_EXTDIR) {
@@ -359,6 +370,10 @@ static void fd_close(struct lfd *d)
     }
     if (d->type == FD_EXT || d->type == FD_EXTDIR) {
         ext2_iunref((uint32_t)d->pipe);
+    }
+    if (d->type == FD_FBX && --fbx_refs <= 0) {
+        fbx_refs = 0;
+        rv_fbx_release();               /* デスクトップに戻す（画面全体を描き直す） */
     }
     if (d->type == FD_DSP && --dsp_refs <= 0) {
         dsp_refs = 0;
@@ -613,6 +628,24 @@ static long vio_rw(uint64_t off, uintptr_t ubuf, size_t len, int wr)
     return rv_user_copy_out(ubuf, v, n * 4) == 0 ? (long)(n * 4) : -EFAULT;
 }
 
+#ifdef TEL_MODEM
+extern long telephony_dev_read(uint64_t *off, char *buf, size_t len);
+extern long telephony_dev_write(const char *buf, size_t len);
+extern int rv_linux_may_control(int io_gid, int net_ok);
+#endif
+
+/* evdev の読む位置は、開いた 1 回ごとに 1 つ（dup した fd とも共有する。Linux の「開いたファイル」と同じ）。
+ * 共有しないと、libwayland のように dup した fd を epoll に入れる使い方で、読んだ側の位置だけが進み、
+ * epoll 側はいつまでも「読める」のままになって、絶え間なく空回りする。id=0 は「自分の位置を使う」 */
+#define EVPOS_MAX 64
+static uint64_t evpos[EVPOS_MAX];
+static int evpos_n = 1;
+static uint64_t *ev_pos_of(struct lfd *d)
+{
+    int id = (int)(d->ino >> 8);
+    return (id > 0 && id < EVPOS_MAX) ? &evpos[id] : &d->off;
+}
+
 /* 装置のファイル（/dev/null など）。名前が合えば fd の種類、なければ 0 */
 static int dev_kind(uintptr_t upath)
 {
@@ -620,8 +653,12 @@ static int dev_kind(uintptr_t upath)
         { "/dev/null", FD_NULL }, { "/dev/zero", FD_ZERO },
         { "/dev/tty", FD_CONSOLE }, { "/dev/console", FD_CONSOLE },
         { "/dev/urandom", FD_RANDOM }, { "/dev/random", FD_RANDOM },
-        { "/dev/dsp", FD_DSP }, { "/dev/fb0", FD_FB }, { "/dev/mouse", FD_MOUSE },
-        { "/dev/io", FD_IO }, { "/dev/iolog", FD_IOLOG }, { "/dev/sda", FD_BLK },
+        { "/dev/dsp", FD_DSP }, { "/dev/fb0", FD_FB }, { "/dev/fb1", FD_FBX }, { "/dev/mouse", FD_MOUSE },
+        { "/dev/io", FD_IO }, { "/dev/iolog", FD_IOLOG },
+#ifdef TEL_MODEM
+        { "/dev/tel", FD_TEL },
+#endif
+        { "/dev/sda", FD_BLK },
         { "/dev/input/event0", FD_INPUT }, { "/dev/input/event1", FD_INPUT + 0x100 },
         { "/dev/stdin", -1 }, { 0, 0 }
     };
@@ -973,11 +1010,20 @@ static long fill_stat(uintptr_t ust, int type, const struct tarfs_file *f, int64
         st.st_mode = S_IFCHR | 0444;
         st.st_rdev = (13UL << 8) | 63;          /* /dev/input/mice と同じ番号 */
         st.st_dev = 0;
+    } else if (type == FD_TEL) {
+        st.st_mode = S_IFCHR | 0600;            /* root だけ（通話の操作） */
+        st.st_rdev = (10UL << 8) | 242;
+        st.st_dev = 0;
     } else if (type == FD_BLK) {
         st.st_mode = S_IFBLK | 0660;
         st.st_rdev = (8UL << 8) | 0;            /* /dev/sda */
         st.st_size = (int64_t)rv_usbms_size();
         st.st_blksize = (int32_t)rv_usbms_block();
+        st.st_dev = 0;
+    } else if (type == FD_FBX) {
+        st.st_mode = S_IFCHR | 0666;
+        st.st_rdev = (29UL << 8) | 1;           /* /dev/fb1（画面全体） */
+        st.st_size = (int64_t)rv_fbx_size();
         st.st_dev = 0;
     } else if (type == FD_FB) {
         st.st_mode = S_IFCHR | 0666;
@@ -1296,8 +1342,15 @@ static long do_read(struct lfd *d, uintptr_t ubuf, size_t len)
         return rv_timerfd_read(d->pipe, ubuf, len, d->nonblock);
     }
     if (d->type == FD_INPUT) {
-        return rv_evdev_read(d->pipe, &d->off, ubuf, len, d->nonblock);
+        return rv_evdev_read(d->pipe, ev_pos_of(d), ubuf, len, d->nonblock);
     }
+#ifdef TEL_MODEM
+    if (d->type == FD_TEL) {
+        char tb[160];
+        long n = telephony_dev_read(&d->off, tb, len < sizeof(tb) ? len : sizeof(tb));
+        return n > 0 && rv_user_copy_out(ubuf, tb, (size_t)n) != 0 ? -EFAULT : n;
+    }
+#endif
     if (d->type == FD_IOLOG) {
         static char lb[2048];
         long n = iomgr_log_read(&d->off, lb, len < sizeof(lb) ? len : sizeof(lb));
@@ -1406,6 +1459,22 @@ static long do_write(struct lfd *d, uintptr_t ubuf, size_t len)
     if (d->type == FD_TIMERFD || d->type == FD_EPOLL || d->type == FD_INPUT) {
         return -EINVAL;
     }
+#ifdef TEL_MODEM
+    if (d->type == FD_TEL) {
+        char tb[64];
+        long r = rv_linux_may_control(-1, 0);       /* root だけ。ネットワーク経由も不可 */
+        if (r != 0) {
+            return r;
+        }
+        if (len == 0 || len >= sizeof(tb)) {
+            return -EINVAL;
+        }
+        if (rv_user_copy_in(tb, ubuf, len) != 0) {
+            return -EFAULT;
+        }
+        return telephony_dev_write(tb, len);
+    }
+#endif
     if (d->type == FD_IO) {
         long r = vio_rw(d->off, ubuf, len, 1);
         if (r > 0) {
@@ -1448,6 +1517,13 @@ static long do_write(struct lfd *d, uintptr_t ubuf, size_t len)
     }
     if (d->type == FD_BLK) {
         long r = rv_usbms_rw(d->off, ubuf, len, 1, 1);
+        if (r > 0) {
+            d->off += (uint64_t)r;
+        }
+        return r;
+    }
+    if (d->type == FD_FBX) {
+        long r = rv_fbx_write(d->off, ubuf, len);
         if (r > 0) {
             d->off += (uint64_t)r;
         }
@@ -1716,7 +1792,7 @@ static int16_t fd_events(struct lfd *x)
     } else if (x->type == FD_TIMERFD) {
         ev = (int16_t)rv_timerfd_events(x->pipe);
     } else if (x->type == FD_INPUT) {
-        ev = (int16_t)rv_evdev_events(x->pipe, x->off);
+        ev = (int16_t)rv_evdev_events(x->pipe, *ev_pos_of(x));
     } else if (x->type == FD_EPOLL) {
         ev = 0;                                 /* epoll の中の epoll は、まだ */
     } else if (x->type == FD_PTM || x->type == FD_PTS) {
@@ -2617,6 +2693,8 @@ int rv_linux_fs_syscall(struct rv_uproc *p, long nr, const uint64_t *a, long *re
             r = ext_rw(d, a[3], (uintptr_t)a[1], (size_t)a[2], 1);
         } else if (d->type == FD_BLK) {
             r = rv_usbms_rw(a[3], (uintptr_t)a[1], (size_t)a[2], 1, 1);
+        } else if (d->type == FD_FBX) {
+            r = rv_fbx_write(a[3], (uintptr_t)a[1], (size_t)a[2]);
         } else if (d->type == FD_FB) {
             r = rv_fb_write(a[3], (uintptr_t)a[1], (size_t)a[2]);
         } else if (d->type == FD_IO) {
@@ -2761,10 +2839,11 @@ int rv_linux_fs_syscall(struct rv_uproc *p, long nr, const uint64_t *a, long *re
             if (fd >= 0) {
                 t[fd].type = FD_INPUT;
                 t[fd].pipe = which;
-                t[fd].ino = which;
                 t[fd].cloexec = (flags & O_CLOEXEC) ? 1 : 0;
                 t[fd].nonblock = (flags & 04000) ? 1 : 0;
                 t[fd].off = rv_evdev_open(which);
+                if (evpos_n < EVPOS_MAX) { evpos[evpos_n] = t[fd].off; t[fd].ino = (uint64_t)which | ((uint64_t)evpos_n << 8); evpos_n++; }
+                else t[fd].ino = which;
             }
             r = fd;
             break;
@@ -2779,6 +2858,18 @@ int rv_linux_fs_syscall(struct rv_uproc *p, long nr, const uint64_t *a, long *re
             r = fd;
             break;
         }
+#ifdef TEL_MODEM
+        if (k == FD_TEL) {
+            fd = alloc_fd(t, 0);
+            if (fd >= 0) {
+                t[fd].type = FD_TEL;
+                t[fd].cloexec = (flags & O_CLOEXEC) ? 1 : 0;
+                t[fd].off = 0;
+            }
+            r = fd;
+            break;
+        }
+#endif
         if (k == FD_IO) {
             fd = alloc_fd(t, 0);
             if (fd >= 0) {
@@ -2814,6 +2905,27 @@ int rv_linux_fs_syscall(struct rv_uproc *p, long nr, const uint64_t *a, long *re
                 t[fd].cloexec = (flags & O_CLOEXEC) ? 1 : 0;
                 t[fd].off = 0;
                 t[fd].f.size = rv_usbms_size();
+            }
+            r = fd;
+            break;
+        }
+        if (k == FD_FBX) {
+            if (!virtio_gpu_present() || rv_fbx_base() == NULL) {
+                r = -ENODEV;
+                break;
+            }
+            if (fbx_refs > 0) {
+                r = -EBUSY;                     /* 画面全体は、1 つのプログラムだけが持てる */
+                break;
+            }
+            fd = alloc_fd(t, 0);
+            if (fd >= 0) {
+                t[fd].type = FD_FBX;
+                t[fd].cloexec = (flags & O_CLOEXEC) ? 1 : 0;
+                t[fd].off = 0;
+                t[fd].f.size = rv_fbx_size();
+                fbx_refs = 1;
+                rv_fbx_acquire();
             }
             r = fd;
             break;
@@ -3589,6 +3701,44 @@ int rv_linux_fs_syscall(struct rv_uproc *p, long nr, const uint64_t *a, long *re
                     r = -EFAULT;
                 }
             }
+        } else if (d->type == FD_FBX) {
+            /* /dev/fb1: FBIOGET_VSCREENINFO・FBIOGET_FSCREENINFO・FBIOPAN_DISPLAY（全体を出す）・0x4680（四角を出す: x y w h の 4 つの u32） */
+            uint32_t v[40];
+            unsigned w, h, z;
+            rv_fbx_geometry(&w, &h);
+            for (z = 0; z < 40; z++) {
+                v[z] = 0;
+            }
+            if (a[1] == 0x4600) {
+                v[0] = w; v[1] = h; v[2] = w; v[3] = h;
+                v[6] = 32;
+                v[8] = 16; v[9] = 8;
+                v[11] = 8; v[12] = 8;
+                v[14] = 0; v[15] = 8;
+                r = rv_user_copy_out((uintptr_t)a[2], v, 160) == 0 ? 0 : -EFAULT;
+            } else if (a[1] == 0x4602) {
+                {
+                    const char *id = "virtio-gpu-full";
+                    for (z = 0; id[z]; z++) {
+                        ((char *)v)[z] = id[z];
+                    }
+                }
+                v[6] = (uint32_t)rv_fbx_size();
+                v[9] = 2;
+                v[12] = w * 4;
+                r = rv_user_copy_out((uintptr_t)a[2], v, 80) == 0 ? 0 : -EFAULT;
+            } else if (a[1] == 0x4606) {
+                r = rv_fbx_flush(0, 0, w, h);
+            } else if (a[1] == 0x4680) {
+                uint32_t q4[4];
+                if (rv_user_copy_in(q4, (uintptr_t)a[2], sizeof(q4)) != 0) {
+                    r = -EFAULT;
+                } else {
+                    r = rv_fbx_flush(q4[0], q4[1], q4[2], q4[3]);
+                }
+            } else {
+                r = -25;                                    /* ENOTTY */
+            }
         } else if (d->type == FD_FB && (a[1] == 0x4600 || a[1] == 0x4602)) {
             /* FBIOGET_VSCREENINFO・FBIOGET_FSCREENINFO（使うところだけ埋める） */
             uint32_t v[40];
@@ -4025,6 +4175,14 @@ int rv_linux_fd_kind(struct rv_uproc *p, long fd, int *idx, int *acc)
         *idx = d->pipe;
         *acc = d->acc;
         return 1;
+    }
+    if (d->type == FD_FBX) {
+        *acc = 2;                       /* 書ける形で共有できる */
+        return 4;                       /* 画面全体 /dev/fb1: 機器のページを共有で写す（linux_mm.c） */
+    }
+    if (d->type == FD_FB) {
+        *acc = 2;                           /* /dev/fb0 は書ける形で共有できる */
+        return 3;
     }
     if (d->type == FD_FILE || d->type == FD_EXT) {
         *acc = 0;

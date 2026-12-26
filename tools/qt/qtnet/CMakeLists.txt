@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.21)
+project(nettest CXX)
+find_package(Qt6 REQUIRED COMPONENTS Core Network)
+qt_standard_project_setup()
+qt_add_executable(nettest main.cpp)
+set(OS ${OSSL_PREFIX}/lib)
+target_link_libraries(nettest PRIVATE Qt6::Core Qt6::Network ${OS}/libssl.a ${OS}/libcrypto.a)
+qt_import_plugins(nettest INCLUDE_BY_TYPE tls Qt6::QTlsBackendOpenSSLPlugin)

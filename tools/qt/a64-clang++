@@ -1,0 +1,11 @@
+#!/bin/bash
+M=/tmp/t/toolchain/musl-a64; C=/tmp/qtb/cxx-a64; GL=/usr/lib/gcc-cross/aarch64-linux-gnu/13
+pre=(--target=aarch64-linux-musl)
+[ 1 = 1 ] && pre+=(-nostdinc++ -isystem $C/include/c++/v1)
+pre+=(-isystem $M/include)
+link=1; for a in "$@"; do case "$a" in -c|-E|-S|-M|-MM) link=0;; esac; done
+if [ $link = 1 ]; then
+  exec clang++ "${pre[@]}" -fuse-ld=lld -static -nostdlib "$@" $M/lib/crt1.o $M/lib/crti.o -L$C/lib -L$M/lib -lc++ -lc++abi -lunwind -lc $GL/libgcc.a $M/lib/crtn.o
+else
+  exec clang++ "${pre[@]}" "$@"
+fi

@@ -16,6 +16,8 @@
 #include <libstr.h>
 #include <rv_priv.h>
 #include "desktop.h"
+#include "splash_sakura.h"
+#include "splash_text.h"
 #include "font16.h"
 
 extern int virtio_gpu_show(unsigned x, unsigned y, unsigned w, unsigned h);
@@ -51,6 +53,8 @@ static uint32_t *app;               /* /dev/fb0（APP_W × APP_H） */
 static uint32_t con_px[CON_W * CON_H];
 static uint32_t bg_row[DESK_H];     /* 背景の色（縦のグラデーション） */
 static volatile int running;
+static volatile int pre_ext;            /* 1: 起動のときから、画面全体を外に渡した状態で始める（起動画面用） */
+static volatile int ext_owner;          /* 1 のあいだは、画面の組み立てをしない（外のプログラムが画面全体を描く） */
 
 /* ---------------------------------------------------------------- 変わった四角 */
 struct rect { int x0, y0, x1, y1; };    /* x1・y1 は含まない */
@@ -1015,6 +1019,9 @@ static void desk_task(INT stacd, void *exinf)
         UNLOCK(st);
         for (i = 0; i < n; i++) {
             int y0;
+            if (ext_owner) {
+                continue;                               /* 外のプログラムが描いている画面を、上書きしない */
+            }
             compose(&list[i]);
             /* 装置へは 48 行ずつ写す（QEMU は 1 回の写しのあいだタイマを遅らせるので、1 回を短くする） */
             for (y0 = list[i].y0; y0 < list[i].y1; y0 += 48) {
@@ -1065,6 +1072,7 @@ void desktop_start(uint32_t *screen, uint32_t *appfb)
     make_clock(rv_now_unix() + TZ_OFFSET);
     clock_min = (int)((rv_now_unix() + TZ_OFFSET) / 60);
     damage(0, 0, DESK_W, DESK_H);
+    ext_owner = pre_ext;                                /* 起動画面を使うときは、最初の 1 枚も組み立てさせない */
     running = 1;
 
     memset(&ct, 0, sizeof(ct));
@@ -1079,6 +1087,70 @@ void desktop_start(uint32_t *screen, uint32_t *appfb)
 }
 
 /* ---------------------------------------------------------------- テスト用 */
+void desktop_external(int on)
+{
+    unsigned long st;
+
+    if (!running) {
+        return;
+    }
+    LOCK(st);
+    ext_owner = on ? 1 : 0;
+    if (!on) {
+        ndmg = 0;                                       /* 戻すときは、画面全体を描き直す */
+    }
+    UNLOCK(st);
+    if (!on) {
+        damage(0, 0, DESK_W, DESK_H);
+    }
+}
+
+/* 起動画面: 桜と文字「Tamazusa」を画面全体に出す（スマホの起動で、合成役を読み込む前に 1 回呼ぶ）。
+ * 画面全体を外に渡した状態にして、合成役がホームの窓を出すまで、この絵が残る。★自作 */
+void desktop_splash_prepare(void)
+{
+    pre_ext = 1;
+}
+
+void desktop_splash(void)
+{
+    int x, y, i;
+    int gap = 14;
+    int gw = SPLASH_SAKURA_W + gap + SPLASH_TEXT_W;     /* 桜 + すきま + 文字（スマホの幅 360 に収まる） */
+    int gx = DESK_W / 2 - gw / 2, cy = DESK_H / 2;
+    if (!running) {
+        return;
+    }
+    desktop_external(1);
+    for (i = 0; i < DESK_W * DESK_H; i++) {
+        scr[i] = 0x2b3a55;                              /* 合成役の背景と同じ色（つなぎ目が見えない） */
+    }
+    for (y = 0; y < SPLASH_SAKURA_H_PX; y++) {          /* 左: 桜（文字より少し小さい） */
+        for (x = 0; x < SPLASH_SAKURA_W; x++) {
+            unsigned p = splash_sakura[y * SPLASH_SAKURA_W + x];
+            unsigned a = p >> 24;
+            uint32_t *d = &scr[(cy - SPLASH_SAKURA_H_PX / 2 + y) * DESK_W + gx + x];
+            unsigned br = (*d >> 16) & 255, bg = (*d >> 8) & 255, bb = *d & 255;
+            unsigned rr = (((p >> 16) & 255) * a + br * (255 - a)) / 255;
+            unsigned gg = (((p >> 8) & 255) * a + bg * (255 - a)) / 255;
+            unsigned b2 = ((p & 255) * a + bb * (255 - a)) / 255;
+            *d = (rr << 16) | (gg << 8) | b2;
+        }
+    }
+    for (y = 0; y < SPLASH_TEXT_H_PX; y++) {            /* 右: 文字（明朝系の字体を、濃さをつけて重ねる） */
+        for (x = 0; x < SPLASH_TEXT_W; x++) {
+            unsigned a = splash_text[y * SPLASH_TEXT_W + x];
+            uint32_t *d = &scr[(cy - SPLASH_TEXT_H_PX / 2 + y) * DESK_W + gx + SPLASH_SAKURA_W + gap + x];
+            unsigned br = (*d >> 16) & 255, bg = (*d >> 8) & 255, bb = *d & 255;
+            unsigned rr = (0xf2 * a + br * (255 - a)) / 255;
+            unsigned gg = (0xf4 * a + bg * (255 - a)) / 255;
+            unsigned b2 = (0xf8 * a + bb * (255 - a)) / 255;
+            *d = (rr << 16) | (gg << 8) | b2;
+        }
+    }
+    virtio_gpu_show(0, 0, DESK_W, DESK_H);
+}
+
 int desktop_running(void)
 {
     return running;

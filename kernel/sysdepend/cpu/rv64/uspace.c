@@ -33,8 +33,13 @@ extern pte_t *rv_mmu_kernel_root(void);
 
 /* ---- ページ割り当て ---- */
 
+#ifdef TEF_VIRT_A64
+#define RV_PAGE_POOL    40960           /* 160MiB（AArch64: Qt のような大きな静的アプリのため。Wayland の窓の絵も同じ所から取る。RAM は 256MiB の枠） */
+#else
 #define RV_PAGE_POOL    12288           /* 48MiB */
-static uint8_t page_pool[RV_PAGE_POOL][PAGE_SIZE] __attribute__((aligned(4096)));
+#endif
+/* 実機（A733）では、BL31 の領域（0x4800_0000〜）をまたがないよう、リンカで別の場所（Kernel.ld の .pagepool）へ置く */
+static uint8_t page_pool[RV_PAGE_POOL][PAGE_SIZE] __attribute__((aligned(4096), section(".pagepool")));
 static uint16_t page_used[RV_PAGE_POOL];    /* 参照の数（0 = 空き）。共有のページは写したところの数だけ増える */
 static int page_free_count = RV_PAGE_POOL;
 static int page_hint;                       /* 次に探し始める場所 */
@@ -205,6 +210,7 @@ struct rv_uproc {
     unsigned  phnum;
     uintptr_t brk_start, brk_cur;       /* brk のヒープ */
     uintptr_t mmap_next;                /* mmap の次の候補 */
+    int       compat_role;              /* 1 = 互換プロセス（専用呼び出し 0x100 以上を呼べる。仕様書 5.6） */
 };
 static struct rv_uproc uprocs[RV_UPROC_MAX];
 
@@ -380,6 +386,7 @@ static struct rv_uproc *uproc_load(const void *image, size_t len, unsigned stack
         return fail(NULL, UPE_SLOT);
     }
     p->used = 1;
+    p->compat_role = 0;
     p->root = page_alloc();
     if (p->root == NULL) {
         return fail(p, UPE_NOMEM);
@@ -479,7 +486,7 @@ uintptr_t rv_uproc_sp(const struct rv_uproc *p)    { return p->sp; }
  * 実行中の空間（satp）のページ表をたどり、ユーザーの文字列を dst に写す。
  * U と R が立っていないページに来たら、そこで止める。戻り値は写した文字数。
  */
-size_t rv_user_copy_str(char *dst, uintptr_t uva, size_t max)
+size_t rv_user_copy_str_direct(char *dst, uintptr_t uva, size_t max)
 {
     uint64_t satp;
     const pte_t *root;
@@ -518,7 +525,7 @@ size_t rv_user_copy_str(char *dst, uintptr_t uva, size_t max)
  * 実行中の空間のユーザーのメモリ uva へ len バイト書く。
  * 範囲のすべてのページに U と W があることを先に確かめ、1 つでもなければ何も書かずに -1。
  */
-int rv_user_copy_out(uintptr_t uva, const void *src, size_t len)
+int rv_user_copy_out_direct(uintptr_t uva, const void *src, size_t len)
 {
     uint64_t satp;
     const pte_t *root;
@@ -747,7 +754,7 @@ int rv_uproc_is_linux(const struct rv_uproc *p) { return p != NULL && p->linux_a
 int rv_uproc_pid(const struct rv_uproc *p)      { return p->pid; }
 
 /* 実行中の空間のユーザーのメモリ uva から len バイト読む。U と R のないページがあれば -1 */
-int rv_user_copy_in(void *dst, uintptr_t uva, size_t len)
+int rv_user_copy_in_direct(void *dst, uintptr_t uva, size_t len)
 {
     uint64_t satp;
     const pte_t *root;
@@ -769,6 +776,77 @@ int rv_user_copy_in(void *dst, uintptr_t uva, size_t len)
     }
     return 0;
 }
+
+/*
+ * ユーザーのメモリの読み書きの入口（間接層）。
+ *   呼び出し側は今までどおり rv_user_copy_in / _out / _str を呼ぶ。既定の表は、上の _direct
+ *   （実行中の空間のページ表をたどる従来の動き）を指すので、動作は変わらない。
+ *   互換プロセス方式（仕様書 5.6）では、ゲストのメモリをカーネルが仲介して写す関数に表を差し替える。
+ */
+struct rv_umem_ops {
+    int    (*copy_in)(void *dst, uintptr_t uva, size_t len);
+    int    (*copy_out)(uintptr_t uva, const void *src, size_t len);
+    size_t (*copy_str)(char *dst, uintptr_t uva, size_t max);
+};
+static const struct rv_umem_ops rv_umem_direct = {
+    rv_user_copy_in_direct, rv_user_copy_out_direct, rv_user_copy_str_direct,
+};
+static const struct rv_umem_ops *rv_umem_cur = &rv_umem_direct;
+
+void rv_umem_set_ops(const struct rv_umem_ops *ops) { rv_umem_cur = (ops != NULL) ? ops : &rv_umem_direct; }
+int rv_user_copy_in(void *dst, uintptr_t uva, size_t len) { return rv_umem_cur->copy_in(dst, uva, len); }
+int rv_user_copy_out(uintptr_t uva, const void *src, size_t len) { return rv_umem_cur->copy_out(uva, src, len); }
+size_t rv_user_copy_str(char *dst, uintptr_t uva, size_t max) { return rv_umem_cur->copy_str(dst, uva, max); }
+
+/*
+ * 他の空間（スロット slot）のユーザーのメモリの読み書き（K2。仕様書 5.6 の compat_copy_*）。
+ *   戻り値 = 写したバイト数。途中のページで失敗したらそこまで。最初のバイトで失敗、
+ *   またはスロットが使われていないときは -1。実行中の空間とは無関係に、slot のページ表をたどる。
+ */
+long rv_umem_xcopy_in(int slot, uintptr_t uva, void *dst, size_t len)
+{
+    const pte_t *root;
+    uint8_t *d = dst;
+    size_t k;
+
+    if (slot < 0 || slot >= RV_UPROC_MAX || !uprocs[slot].used || uva + len < uva) {
+        return -1;
+    }
+    root = uprocs[slot].root;
+    for (k = 0; k < len; k++) {
+        uintptr_t pa;
+        pte_t e = translate(root, uva + k, &pa);
+        if (!PTE_UR(e)) {
+            break;
+        }
+        d[k] = *(const volatile uint8_t *)pa;
+    }
+    return (k == 0 && len != 0) ? -1 : (long)k;
+}
+
+long rv_umem_xcopy_out(int slot, uintptr_t uva, const void *src, size_t len)
+{
+    const pte_t *root;
+    const uint8_t *s = src;
+    size_t k;
+
+    if (slot < 0 || slot >= RV_UPROC_MAX || !uprocs[slot].used || uva + len < uva) {
+        return -1;
+    }
+    root = uprocs[slot].root;
+    for (k = 0; k < len; k++) {
+        uintptr_t pa;
+        pte_t e = translate(root, uva + k, &pa);
+        if (!PTE_UW(e)) {
+            break;
+        }
+        *(volatile uint8_t *)pa = s[k];
+    }
+    return (k == 0 && len != 0) ? -1 : (long)k;
+}
+
+int  rv_uproc_compat_role(const struct rv_uproc *p)        { return p != NULL && p->compat_role; }
+void rv_uproc_set_compat_role(struct rv_uproc *p, int v)   { if (p != NULL) { p->compat_role = v; } }
 
 /* [lo, hi) に 0 で埋めたページを R/W で写す（すでにあるページはそのまま） */
 static int map_anon(struct rv_uproc *p, uintptr_t lo, uintptr_t hi)
@@ -927,6 +1005,18 @@ int rv_linux_map_shared(struct rv_uproc *p, uintptr_t va, void *kpage, int writa
     return 0;
 }
 
+/* ページの領域の外のページ（画面 /dev/fb0 など）を va に共有で写す。参照は数えない（自前の設計）。成功 0 */
+int rv_linux_map_device(struct rv_uproc *p, uintptr_t va, void *kpage, int writable)
+{
+    pte_t *slot = pte_slot(p->root, va);
+    if (slot == NULL || (*slot & PTE_V)) {
+        return -1;
+    }
+    *slot = MK_UPTE(kpage, UP_R | (writable ? UP_W : 0) | UP_SHARED);
+    arch_tlb_flush();
+    return 0;
+}
+
 /* [lo, hi) に無名のページを写す（mremap で広げた分など）。成功 0 */
 int rv_linux_map_anon_at(struct rv_uproc *p, uintptr_t lo, uintptr_t hi, int shared)
 {
@@ -1002,6 +1092,7 @@ struct rv_uproc *rv_uproc_fork(const struct rv_uproc *p)
         return NULL;
     }
     c->used = 1;
+    c->compat_role = 0;
     c->root = page_alloc();
     if (c->root == NULL) {
         c->used = 0;
@@ -1033,7 +1124,9 @@ struct rv_uproc *rv_uproc_fork(const struct rv_uproc *p)
                 }
                 slot = pte_slot(c->root, va);
                 if (PTE_IS_SHARED(e) && slot != NULL
-                    && page_ref((void *)(uintptr_t)PTE_TO_PA(e)) == 0) {
+                    && ((uintptr_t)PTE_TO_PA(e) < (uintptr_t)page_pool
+                        || (uintptr_t)PTE_TO_PA(e) >= (uintptr_t)page_pool + (uintptr_t)RV_PAGE_POOL * PAGE_SIZE
+                        || page_ref((void *)(uintptr_t)PTE_TO_PA(e)) == 0)) {
                     *slot = e;                  /* 共有のページ: 同じページを指す */
                     continue;
                 }

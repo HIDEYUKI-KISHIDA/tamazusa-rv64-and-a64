@@ -1,0 +1,14 @@
+<RCC>
+  <qresource prefix="/icons">
+    <file alias="contacts.png">icons/contacts.png</file>
+    <file alias="calc.png">icons/calc.png</file>
+    <file alias="calendar.png">icons/calendar.png</file>
+    <file alias="todo.png">icons/todo.png</file>
+    <file alias="memo.png">icons/memo.png</file>
+    <file alias="clock.png">icons/clock.png</file>
+    <file alias="phone.png">icons/phone.png</file>
+    <file alias="settings.png">icons/settings.png</file>
+    <file alias="t88basic.png">icons/t88basic.png</file>
+    <file alias="x68k.png">icons/x68k.png</file>
+  </qresource>
+</RCC>

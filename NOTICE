@@ -27,9 +27,25 @@ T88-BASIC (part of this repository, but under different terms)
   Note:     N88-BASIC is a product of NEC Corporation. T88-BASIC is an
             independent implementation and is not affiliated with NEC.
 
-GNU Unifont (screen font used by T88-BASIC)
--------------------------------------------
+GNU Unifont (screen font used by the kernel's display (kernel/gui/font16.c) and by T88-BASIC)
+------------------------------------------------------------------------------------------
   License:  SIL Open Font License 1.1 (docs/licenses/OFL-1.1.txt)
+
+Other third-party code in this repository
+-----------------------------------------
+  - apps/calculator ... derived from the OPIE calculator (Qtopia,
+      Copyright (C) 2000 Trolltech AS and others), GNU GPL v2
+      (apps/calculator/LICENSE.GPL). This directory is GPL v2, not MIT.
+      The original copyright notices must be kept when it is distributed.
+  - apps/x68k ... a Qt window that runs the px68k-libretro X68000 emulator core
+      (stated by the author as GNU GPL v2; the license of that core has not
+      been re-checked here). The core itself is NOT included in this
+      repository. A program built by linking the core is distributed under the
+      core's license. apps/x68k/libretro.h is the libretro API header
+      (Copyright (C) 2010-2024 The RetroArch team, MIT-style; the license text
+      is at the top of the file). ROMs and disk images of the X68000 are not
+      included and must be supplied by the user.
+  - third_party/font8x8 ... 8x8 bitmap font, Public Domain (see the file header).
 
 Components included in the distributed disk image
 -------------------------------------------------
@@ -41,6 +57,19 @@ and, where required, the corresponding source must be provided with it.
                        started by default)
   - BusyBox .......... GNU GPL v2
   - GNU bash ......... GNU GPL v3
+  - Anthy (anthy-unicode 1.0.0.20260213, kana-kanji conversion; anthy-agent-unicode
+    and anthy.dic under /anthy on the disk)
+      Source:   https://github.com/fujiwarat/anthy-unicode (tag 1.0.0.20260213)
+      Build:    tools/build_anthy_a64.sh (static, musl)
+      Program:  GNU LGPL v2.1 or later (docs/licenses/LGPL-2.1-anthy-unicode.txt)
+      Dictionary data: GNU GPL v2 (docs/licenses/GPL-2.0-anthy-dictionary.txt).
+                The dictionary anthy.dic is generated from alt-cannadic/* and
+                mkworddic/*.t (except base.t and zipcode.t), which upstream
+                releases under the GPL v2. Upstream regards the dictionary as
+                mere aggregation with the LGPL program; that is a legal question
+                and is not decided here. When an image containing anthy.dic is
+                distributed, provide the GPL v2 text and the corresponding source
+                (the upstream tag above plus tools/build_anthy_a64.sh).
 The GPL components are separate programs. They are not combined with the
 MIT-licensed or PolyForm-licensed code of this repository into one program.
 No SSH host key is included in the image; a key is created when sshd is

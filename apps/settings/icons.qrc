@@ -1,0 +1,13 @@
+<RCC><qresource prefix="/cat">
+    <file alias="network.png">icons/network.png</file>
+    <file alias="account.png">icons/account.png</file>
+    <file alias="display.png">icons/display.png</file>
+    <file alias="sound.png">icons/sound.png</file>
+    <file alias="battery.png">icons/battery.png</file>
+    <file alias="storage.png">icons/storage.png</file>
+    <file alias="apps.png">icons/apps.png</file>
+    <file alias="privacy.png">icons/privacy.png</file>
+    <file alias="language.png">icons/language.png</file>
+    <file alias="access.png">icons/access.png</file>
+    <file alias="general.png">icons/general.png</file>
+</qresource></RCC>

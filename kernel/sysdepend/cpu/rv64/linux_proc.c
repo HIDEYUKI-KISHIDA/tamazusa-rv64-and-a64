@@ -71,13 +71,23 @@ extern int  rv_uproc_is_linux(const struct rv_uproc *p);
 #define SIG_IGN 1
 
 #define CLONE_VM        0x00000100
+#define CLONE_FS        0x00000200
+#define CLONE_FILES     0x00000400
+#define CLONE_SIGHAND   0x00000800
 #define CLONE_THREAD    0x00010000
+#define CLONE_SETTLS    0x00080000
+#define CLONE_PARENT_SETTID  0x00100000
+#define CLONE_CHILD_CLEARTID 0x00200000
+#define CLONE_CHILD_SETTID   0x01000000
+#ifndef TF_TLS
+#define TF_TLS          3           /* RISC-V: x4（tp）。AArch64 は rv_priv.h の TF_TLS（TPIDR_EL0） */
+#endif
 #define WNOHANG         1
 #define SIGSEGV         11
 
 #define LPROC_MAX   32
 #define LINUX_PRI   10              /* Linux のプロセスのタスクの優先度（タイマで時分割する） */
-enum { LP_FREE = 0, LP_RUN, LP_ZOMBIE };
+enum { LP_FREE = 0, LP_RUN, LP_ZOMBIE, LP_TDEAD /* 終わったスレッド: タスクがまだ消えていない */ };
 
 struct lproc {
     int state;
@@ -108,8 +118,27 @@ struct lproc {
     int groups[8];
     int net;                        /* ネットワークのソケットを開いた（このプロセスか親）。機器を動かせない（安全の決まり 6） */
     char comm[16];                  /* プログラムの名前（記録のため） */
+    /* スレッド（CLONE_THREAD）。スレッドは先頭と同じ pid（= tgid）を持ち、tid だけが別。
+     * 空間・fd の表・シグナルの処理関数の表は、先頭のものを共有する。 */
+    int is_thread;                  /* 1 = グループの先頭ではないスレッド */
+    int tid;                        /* スレッドの番号（先頭は pid と同じ値として扱う） */
+    struct lproc *leader;           /* スレッドのとき: グループの先頭 */
+    int nextra;                     /* 先頭のとき: 生きている先頭以外のスレッドの数 */
+    ID  twaiter;                    /* 先頭のとき: スレッドが全部終わるのを待っているタスク */
+    volatile int gexit;             /* 先頭のとき: グループ全体を終わらせる（exit_group・致命的なシグナル） */
+    long gexit_code;
+    uintptr_t clear_tid;            /* CHILD_CLEARTID / set_tid_address: 終了時に 0 を書いて futex を起こす番地 */
 };
 static struct lproc procs[LPROC_MAX];
+static int rv_linux_mt;             /* スレッドを作ったことがある（作ったあとだけ mm の排他を使う） */
+static ID mm_mtx;
+
+static inline struct lproc *grp(const struct lproc *lp)
+{
+    return (struct lproc *)(lp->leader ? lp->leader : lp);
+}
+#define ACT(lp) (grp(lp)->act)
+static inline int lp_tid(const struct lproc *lp) { return lp->is_thread ? lp->tid : lp->pid; }
 static int sig_deliverable(const struct lproc *lp);
 
 volatile unsigned long rv_linux_forks, rv_linux_execs, rv_linux_reaped;   /* テスト用 */
@@ -118,7 +147,7 @@ static struct lproc *by_pid(int pid)
 {
     int i;
     for (i = 0; i < LPROC_MAX; i++) {
-        if (procs[i].state != LP_FREE && procs[i].pid == pid) {
+        if (procs[i].state != LP_FREE && !procs[i].is_thread && procs[i].pid == pid) {
             return &procs[i];
         }
     }
@@ -139,14 +168,12 @@ static struct lproc *alloc_proc(void)
 }
 
 /* 実行中のプロセス（表になければ、親なしとして登録する） */
+static struct lproc *find_proc(struct rv_uproc *u);
 static struct lproc *current_proc(struct rv_uproc *u)
 {
-    int i;
-    struct lproc *lp;
-    for (i = 0; i < LPROC_MAX; i++) {
-        if (procs[i].state == LP_RUN && procs[i].u == u) {
-            return &procs[i];
-        }
+    struct lproc *lp = find_proc(u);
+    if (lp != NULL) {
+        return lp;
     }
     lp = alloc_proc();
     if (lp != NULL) {
@@ -186,6 +213,7 @@ static int exit_status(const struct lproc *lp, long code)
 }
 
 static void post_signal(struct lproc *lp, int sig);
+static void group_kill(struct lproc *me, int sig);
 
 int rv_linux_getppid(struct rv_uproc *u)
 {
@@ -194,6 +222,121 @@ int rv_linux_getppid(struct rv_uproc *u)
 }
 
 /* ---- fork ---- */
+
+/* 終わったスレッドのタスクを消して、表を空ける。lead が NULL なら全グループ。block = 1 なら休止するまで待つ */
+static void reap_threads(struct lproc *lead, int block)
+{
+    int i;
+    for (i = 0; i < LPROC_MAX; i++) {
+        struct lproc *t = &procs[i];
+        if (t->state != LP_TDEAD || (lead != NULL && t->leader != lead)) {
+            continue;
+        }
+        if (tk_del_tsk(t->task) == E_OBJ) {
+            if (!block) {
+                continue;               /* まだ休止になっていない: 次の機会に */
+            }
+            while (tk_del_tsk(t->task) == E_OBJ) {
+                tk_dly_tsk(1);
+            }
+        }
+        t->state = LP_FREE;
+    }
+}
+
+/* グループの先頭 lead 以外のスレッドが全部終わるのを待つ（先頭が終わるとき、空間を返す前に） */
+static void wait_threads(struct lproc *lead)
+{
+    for (;;) {
+        tk_dis_dsp();
+        if (lead->nextra == 0) {
+            lead->twaiter = 0;
+            tk_ena_dsp();
+            reap_threads(lead, 1);
+            return;
+        }
+        lead->twaiter = tk_get_tid();
+        tk_ena_dsp();
+        tk_slp_tsk(TMO_FEVR);
+    }
+}
+
+/* グループのスレッドを全部起こす（終了の知らせ。眠るシステムコールは -EINTR で戻る） */
+static void wake_group(struct lproc *lead)
+{
+    int i;
+    for (i = 0; i < LPROC_MAX; i++) {
+        struct lproc *t = &procs[i];
+        if (t->state == LP_RUN && grp(t) == lead && t->runtid > 0) {
+            tk_wup_tsk(t->runtid);
+        }
+    }
+}
+
+/* シグナルで終わる。スレッドがいれば、グループ全体を終わらせる（Linux と同じ） */
+static void group_kill(struct lproc *me, int sig)
+{
+    struct lproc *lead = grp(me);
+    lead->killsig = sig;
+    if (lead->nextra > 0 || me->is_thread) {
+        lead->gexit_code = -1;
+        lead->gexit = 1;
+        wake_group(lead);
+    }
+}
+
+/* exit_group: スレッドがいれば、グループ全体を終わらせる。呼んだタスク自身は、呼び出し側が終わらせる */
+void rv_linux_exit_group(struct rv_uproc *u, long code)
+{
+    struct lproc *me = find_proc(u);
+    struct lproc *lead;
+    if (me == NULL) {
+        return;
+    }
+    lead = grp(me);
+    if (lead->nextra > 0 || me->is_thread) {
+        lead->gexit_code = code & 0xff;
+        lead->gexit = 1;
+        wake_group(lead);
+    }
+}
+
+extern void rv_user_space_enter(uint64_t satp);
+extern void rv_user_space_leave(void);
+extern int  rv_linux_futex_wake_key(uint64_t satp, uintptr_t addr, int n, uint32_t bits);
+
+/* スレッドのタスク: 終わったら CHILD_CLEARTID の番地に 0 を書いて futex を起こし、自分の表を空ける */
+static void thread_task(INT stacd, void *exinf)
+{
+    struct lproc *lp = &procs[stacd];
+    struct lproc *lead = lp->leader;
+    uint64_t satp = rv_uproc_satp(lp->u);
+    long code;
+    (void)exinf;
+
+    lp->runtid = tk_get_tid();
+    code = rv_run_user_frame_in_space(satp, lp->frame);
+    if (code < 0 && lead->killsig == 0) {
+        group_kill(lp, SIGSEGV);    /* スレッドの異常終了はプロセス全体の SIGSEGV */
+    }
+    if (lp->clear_tid != 0) {
+        int zero = 0;
+        rv_user_space_enter(satp);
+        rv_user_copy_out(lp->clear_tid, &zero, sizeof(zero));
+        rv_linux_futex_wake_key(satp, lp->clear_tid, 1, 0xffffffffu);
+        rv_user_space_leave();
+    }
+    tk_dis_dsp();
+    lp->state = LP_TDEAD;           /* タスクは、あとで reap_threads が消す（wait4 で消す者がいない） */
+    lp->runtid = 0;
+    lp->u = NULL;
+    lead->nextra--;
+    if (lead->twaiter > 0) {
+        tk_wup_tsk(lead->twaiter);
+    }
+    tk_ena_dsp();
+    tk_ext_tsk();
+}
 
 static void child_task(INT stacd, void *exinf)
 {
@@ -205,6 +348,13 @@ static void child_task(INT stacd, void *exinf)
     lp->runtid = tk_get_tid();
     code = rv_run_user_frame_in_space(rv_uproc_satp(lp->u), lp->frame);
 
+    if (code < 0 && lp->killsig == 0 && lp->nextra > 0) {
+        group_kill(lp, SIGSEGV);    /* 先頭が異常終了: ほかのスレッドも終わらせる */
+    }
+    wait_threads(lp);               /* スレッドが残っていれば、全部終わるまで空間を返さない */
+    if (lp->gexit && lp->killsig == 0) {
+        code = lp->gexit_code;      /* ほかのスレッドの exit_group */
+    }
     rv_uproc_free(lp->u);           /* 空間と fd を返す（パイプの相手もここで起きる） */
     tk_dis_dsp();                   /* T-Kernel のディスパッチ禁止は入れ子にできない: 上の解放の外で */
     lp->u = NULL;
@@ -224,7 +374,102 @@ static void child_task(INT stacd, void *exinf)
     tk_ext_tsk();
 }
 
-long rv_linux_clone(struct rv_uproc *u, const uint64_t *f, unsigned long flags, uintptr_t newsp)
+/*
+ * スレッド（CLONE_THREAD）: 空間・fd の表を複製せず、親と共有する新しいタスクを動かす。
+ *   musl の pthread_create が渡す形（CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS|
+ *   PARENT_SETTID|CHILD_CLEARTID）を受ける。tid は pid と同じ番号の並びから取る。
+ */
+static long clone_thread(struct rv_uproc *u, struct lproc *parent, const uint64_t *f, unsigned long flags,
+                         uintptr_t newsp, uintptr_t ptid, uintptr_t tls, uintptr_t ctid)
+{
+    struct lproc *lead = grp(parent);
+    struct lproc *lp;
+    T_CTSK ctsk;
+    ID task;
+    int tid;
+    const unsigned long need = CLONE_VM | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+
+    if ((flags & need) != need || newsp == 0) {
+        return -EINVAL;
+    }
+    if (!rv_linux_mt) {
+        T_CMTX cm;
+        memset(&cm, 0, sizeof(cm));
+        cm.mtxatr = TA_TFIFO;
+        mm_mtx = tk_cre_mtx(&cm);
+        if (mm_mtx <= 0) {
+            return -ENOMEM;
+        }
+        rv_linux_mt = 1;
+    }
+    reap_threads(NULL, 0);              /* 終わったスレッドのタスクを先に片付ける */
+    if ((lp = alloc_proc()) == NULL) {
+        return -ENOMEM;
+    }
+    tid = rv_uproc_next_pid();
+    if (((flags & CLONE_PARENT_SETTID) && rv_user_copy_out(ptid, &tid, sizeof(tid)) != 0) ||
+        ((flags & CLONE_CHILD_SETTID) && rv_user_copy_out(ctid, &tid, sizeof(tid)) != 0)) {
+        return -EFAULT;
+    }
+    lp->state = LP_RUN;
+    lp->is_thread = 1;
+    lp->leader = lead;
+    lp->pid = lead->pid;
+    lp->tid = tid;
+    lp->ppid = lead->ppid;
+    lp->u = u;
+    lp->pgid = lead->pgid;
+    lp->sid = lead->sid;
+    lp->ctty = lead->ctty;
+    lp->uid = lead->uid;
+    lp->euid = lead->euid;
+    lp->suid = lead->suid;
+    lp->gid = lead->gid;
+    lp->egid = lead->egid;
+    lp->sgid = lead->sgid;
+    lp->ngroups = lead->ngroups;
+    memcpy(lp->groups, lead->groups, sizeof(lp->groups));
+    lp->net = lead->net;
+    memcpy(lp->comm, lead->comm, sizeof(lp->comm));
+    lp->sig_blocked = parent->sig_blocked;
+    memcpy(lp->frame, f, TF_WORDS * sizeof(uint64_t));
+    lp->frame[TF_A0] = 0;               /* 子の戻り値は 0 */
+    lp->frame[TF_SP] = newsp;
+    if (flags & CLONE_SETTLS) {
+        lp->frame[TF_TLS] = tls;
+    }
+    if (flags & CLONE_CHILD_CLEARTID) {
+        lp->clear_tid = ctid;
+    }
+
+    memset(&ctsk, 0, sizeof(ctsk));
+    ctsk.tskatr = TA_HLNG | TA_RNG0;
+    ctsk.itskpri = LINUX_PRI;
+    ctsk.stksz = 16384;
+    ctsk.task = (FP)thread_task;
+    task = tk_cre_tsk(&ctsk);
+    if (task <= 0) {
+        lp->state = LP_FREE;
+        return -ENOMEM;
+    }
+    lp->task = task;
+    rv_fpu_copy_current_to(rv_tcb_of(task));
+    tk_dis_dsp();
+    lead->nextra++;                     /* 動き出す前に数える（先頭が先に終わっても待たせるため） */
+    tk_ena_dsp();
+    if (tk_sta_tsk(task, (INT)(lp - procs)) != E_OK) {
+        tk_dis_dsp();
+        lead->nextra--;
+        tk_ena_dsp();
+        tk_del_tsk(task);
+        lp->state = LP_FREE;
+        return -ENOMEM;
+    }
+    return tid;
+}
+
+long rv_linux_clone(struct rv_uproc *u, const uint64_t *f, unsigned long flags, uintptr_t newsp,
+                    uintptr_t ptid, uintptr_t tls, uintptr_t ctid)
 {
     struct lproc *parent = current_proc(u);
     struct lproc *lp;
@@ -234,7 +479,10 @@ long rv_linux_clone(struct rv_uproc *u, const uint64_t *f, unsigned long flags, 
     int pid;
 
     if (flags & CLONE_THREAD) {
-        return -ENOSYS;             /* スレッドは後の段 */
+        if (parent == NULL) {
+            return -ENOMEM;
+        }
+        return clone_thread(u, parent, f, flags, newsp, ptid, tls, ctid);
     }
     if (parent == NULL || (lp = alloc_proc()) == NULL) {
         return -ENOMEM;
@@ -265,7 +513,7 @@ long rv_linux_clone(struct rv_uproc *u, const uint64_t *f, unsigned long flags, 
     lp->net = parent->net;
     memcpy(lp->comm, parent->comm, sizeof(lp->comm));
     lp->sig_blocked = parent->sig_blocked;
-    memcpy(lp->act, parent->act, sizeof(lp->act));
+    memcpy(lp->act, ACT(parent), sizeof(lp->act));
     memcpy(lp->frame, f, TF_WORDS * sizeof(uint64_t));
     lp->frame[TF_A0] = 0;               /* 子の戻り値（a0）は 0 */
     if ((flags & CLONE_VM) && newsp != 0) {
@@ -312,10 +560,10 @@ long rv_linux_wait4(struct rv_uproc *u, long pid, uintptr_t ustatus, long option
         int have_child = 0;
 
         tk_dis_dsp();
-        me->waiter = tk_get_tid();      /* 先に記録（子の終了と行き違っても起床要求が残る） */
+        grp(me)->waiter = tk_get_tid();     /* 先に記録（子の終了と行き違っても起床要求が残る） */
         for (i = 0; i < LPROC_MAX; i++) {
             struct lproc *c = &procs[i];
-            if (c->state == LP_FREE || c->ppid != me->pid || c == me) {
+            if (c->state == LP_FREE || c->is_thread || c->ppid != me->pid || c == grp(me)) {
                 continue;
             }
             if (pid > 0 && c->pid != pid) {
@@ -328,7 +576,7 @@ long rv_linux_wait4(struct rv_uproc *u, long pid, uintptr_t ustatus, long option
             }
         }
         if (z != NULL || !have_child || (options & WNOHANG)) {
-            me->waiter = 0;
+            grp(me)->waiter = 0;
         }
         tk_ena_dsp();
 
@@ -354,7 +602,7 @@ long rv_linux_wait4(struct rv_uproc *u, long pid, uintptr_t ustatus, long option
         tk_slp_tsk(TMO_FEVR);
         if (sig_deliverable(me)) {
             tk_dis_dsp();
-            me->waiter = 0;
+            grp(me)->waiter = 0;
             tk_ena_dsp();
             return -EINTR;
         }
@@ -363,7 +611,11 @@ long rv_linux_wait4(struct rv_uproc *u, long pid, uintptr_t ustatus, long option
 
 /* ---- execve ---- */
 
-#define EXEC_ELF_MAX    (4 * 1024 * 1024)   /* busybox・bash の全部入りが入る大きさ */
+#ifdef TEF_VIRT_A64
+#define EXEC_ELF_MAX    (20 * 1024 * 1024)   /* AArch64: Qt の静的アプリ（約 14MB、QML 入りは約 18MB）が入る大きさ */
+#else
+#define EXEC_ELF_MAX    (4 * 1024 * 1024)    /* busybox・bash の全部入りが入る大きさ */
+#endif
 #define EXEC_ARGS_MAX   16
 #define EXEC_STR_MAX    1024
 
@@ -582,6 +834,9 @@ long rv_linux_execve(struct rv_uproc *u, uint64_t *f, uintptr_t upath, uintptr_t
     if (me == NULL || rv_user_copy_str(path, upath, sizeof(path)) == 0) {
         return -EFAULT;
     }
+    if (grp(me)->nextra > 0 || me->is_thread) {
+        return -ENOSYS;             /* スレッドがいるプロセスの execve（Linux は他のスレッドを終わらせる）は未対応 */
+    }
     if (exec_lock() != 0) {
         return -ENOMEM;
     }
@@ -608,10 +863,10 @@ long rv_linux_execve(struct rv_uproc *u, uint64_t *f, uintptr_t upath, uintptr_t
     rv_linux_fs_exec(rv_uproc_slot(u), rv_uproc_slot(nu));
     me->u = nu;
     for (i = 1; i <= 64; i++) {      /* 処理関数は新しいプログラムにないので既定に戻す（無視はそのまま） */
-        if (me->act[i].handler != SIG_IGN) {
-            me->act[i].handler = SIG_DFL;
-            me->act[i].flags = 0;
-            me->act[i].mask = 0;
+        if (ACT(me)[i].handler != SIG_IGN) {
+            ACT(me)[i].handler = SIG_DFL;
+            ACT(me)[i].flags = 0;
+            ACT(me)[i].mask = 0;
         }
     }
     rv_set_current_space(rv_uproc_satp(nu));
@@ -665,6 +920,13 @@ long rv_linux_run_process(struct rv_uproc *p)
         }
     }
     rv_tty_set_foreground(0);
+    if (code < 0 && lp->killsig == 0 && lp->nextra > 0) {
+        group_kill(lp, SIGSEGV);
+    }
+    wait_threads(lp);
+    if (lp->gexit && lp->killsig == 0) {
+        code = lp->gexit_code;
+    }
     if (lp->killsig > 0) {
         code = 128 + lp->killsig;
     }
@@ -737,10 +999,10 @@ static int ignored(const struct lproc *lp, int sig)
     if (sig == SIGKILL) {
         return 0;
     }
-    if (lp->act[sig].handler == SIG_IGN) {
+    if (ACT(lp)[sig].handler == SIG_IGN) {
         return 1;
     }
-    return lp->act[sig].handler == SIG_DFL && default_action(sig) == DEF_IGN;
+    return ACT(lp)[sig].handler == SIG_DFL && default_action(sig) == DEF_IGN;
 }
 
 /* 割込み処理の中からも呼べる（表の書き換えは保留のビットだけ、起こすのは tk_wup_tsk） */
@@ -758,22 +1020,31 @@ static void post_signal(struct lproc *lp, int sig)
 
 static int sig_deliverable(const struct lproc *lp)
 {
-    return lp != NULL && (lp->sig_pending & ~(lp->sig_blocked & ~UNBLOCKABLE)) != 0;
+    return lp != NULL && (grp(lp)->gexit ||
+                          (lp->sig_pending & ~(lp->sig_blocked & ~UNBLOCKABLE)) != 0);
 }
 
-/* 表を見るだけ（なければ登録しない） */
+/* 表を見るだけ（なければ登録しない）。同じ空間を共有するスレッドが複数いるときは、
+ * 呼んだタスク自身のもの（runtid が一致）を返す。見つからなければ先頭を返す */
 static struct lproc *find_proc(struct rv_uproc *u)
 {
     int i;
+    ID me = tk_get_tid();
+    struct lproc *first = NULL;
     if (u == NULL) {
         return NULL;
     }
     for (i = 0; i < LPROC_MAX; i++) {
         if (procs[i].state == LP_RUN && procs[i].u == u) {
-            return &procs[i];
+            if (procs[i].runtid == me && me > 0) {
+                return &procs[i];
+            }
+            if (first == NULL || (first->is_thread && !procs[i].is_thread)) {
+                first = &procs[i];
+            }
         }
     }
-    return NULL;
+    return first;
 }
 
 /* 眠るシステムコールから: 実行中のプロセスに届けるシグナルがあれば 1（-EINTR で戻る） */
@@ -788,7 +1059,7 @@ void rv_linux_signal_pgrp(int pgid, int sig)
 {
     int i;
     for (i = 0; i < LPROC_MAX; i++) {
-        if (procs[i].state == LP_RUN && procs[i].pgid == pgid) {
+        if (procs[i].state == LP_RUN && !procs[i].is_thread && procs[i].pgid == pgid) {
             post_signal(&procs[i], sig);
         }
     }
@@ -814,7 +1085,7 @@ long rv_linux_kill(struct rv_uproc *u, long pid, long sig)
     for (i = 0; i < LPROC_MAX; i++) {
         struct lproc *t = &procs[i];
         int match;
-        if (t->state == LP_FREE) {
+        if (t->state == LP_FREE || t->is_thread) {
             continue;
         }
         if (pid > 0) {
@@ -845,7 +1116,7 @@ long rv_linux_sigaction(struct rv_uproc *u, long sig, uintptr_t uact, uintptr_t 
     if (me == NULL || sig < 1 || sig > 64 || size != 8) {
         return -EINVAL;
     }
-    if (uoact != 0 && rv_user_copy_out(uoact, &me->act[sig], sizeof(struct lsigact)) != 0) {
+    if (uoact != 0 && rv_user_copy_out(uoact, &ACT(me)[sig], sizeof(struct lsigact)) != 0) {
         return -EFAULT;
     }
     if (uact != 0) {
@@ -855,7 +1126,7 @@ long rv_linux_sigaction(struct rv_uproc *u, long sig, uintptr_t uact, uintptr_t 
         if (sig == SIGKILL || sig == SIGSTOP) {
             return -EINVAL;
         }
-        me->act[sig] = na;
+        ACT(me)[sig] = na;
         if (ignored(me, (int)sig)) {    /* 無視にしたら、保留も捨てる */
             __atomic_fetch_and(&me->sig_pending, ~SIGBIT(sig), __ATOMIC_SEQ_CST);
         }
@@ -1147,6 +1418,10 @@ int rv_signal_user_return(uint64_t *f)
     if (!rv_uproc_is_linux(u) || (me = find_proc(u)) == NULL) {
         return 0;
     }
+    if (grp(me)->gexit) {               /* グループ全体の終了（exit_group・致命的なシグナル） */
+        f[TF_A0] = (uint64_t)grp(me)->gexit_code;
+        return 2;
+    }
     for (;;) {
         struct lsigact *a;
         struct lnx_sigframe sf;
@@ -1163,12 +1438,12 @@ int rv_signal_user_return(uint64_t *f)
             sig = SIGKILL;
         }
         __atomic_fetch_and(&me->sig_pending, ~SIGBIT(sig), __ATOMIC_SEQ_CST);
-        a = &me->act[sig];
+        a = &ACT(me)[sig];
         if (ignored(me, sig)) {
             continue;
         }
         if (a->handler == SIG_DFL) {
-            me->killsig = sig;          /* 既定の動作: 終了 */
+            group_kill(me, sig);        /* 既定の動作: 終了（スレッドがいればグループ全体） */
             f[TF_A0] = (uint64_t)-1;
             return 2;
         }
@@ -1187,7 +1462,7 @@ int rv_signal_user_return(uint64_t *f)
         sf_save_regs(&sf, f);
         sp = (f[TF_SP] - sizeof(sf)) & ~(uintptr_t)15;
         if (rv_user_copy_out(sp, &sf, sizeof(sf)) != 0) {
-            me->killsig = 11;                   /* スタックに積めない: SIGSEGV で終わる */
+            group_kill(me, 11);                 /* スタックに積めない: SIGSEGV で終わる */
             f[TF_A0] = (uint64_t)-1;
             return 2;
         }
@@ -1220,7 +1495,7 @@ long rv_linux_sigreturn(struct rv_uproc *u, uint64_t *f)
 
     if (me == NULL || rv_user_copy_in(&sf, f[TF_SP], sizeof(sf)) != 0) {
         if (me != NULL) {
-            me->killsig = 11;
+            group_kill(me, 11);
         }
         f[TF_A0] = (uint64_t)-1;
         return 1;                               /* 壊れたフレーム: 終わらせる */
@@ -1237,6 +1512,11 @@ static uint64_t now_us(void)
     uint64_t t;
     t = RV_RDTIME();
     return t / 10;                      /* QEMU virt の time は 10MHz */
+}
+
+uint64_t rv_linux_now_us(void)
+{
+    return now_us();
 }
 
 /* タイマの割込みごと（10ms、割込み処理の中）: 時間になったプロセスへ SIGALRM */
@@ -1507,4 +1787,61 @@ int rv_linux_who(int *pid, int *uid, char *comm, int max)
     }
     comm[k] = 0;
     return lp ? lp->net : 0;
+}
+
+/* ==================================================================
+ * スレッド用のシステムコール
+ * ================================================================== */
+
+long rv_linux_gettid(struct rv_uproc *u)
+{
+    struct lproc *me = find_proc(u);
+    return me ? lp_tid(me) : rv_uproc_pid(u);
+}
+
+/* set_tid_address: スレッドが終わるとき 0 を書いて futex を起こす番地を決め、tid を返す */
+long rv_linux_set_tid_address(struct rv_uproc *u, uintptr_t addr)
+{
+    struct lproc *me = current_proc(u);
+    if (me == NULL) {
+        return rv_uproc_pid(u);
+    }
+    me->clear_tid = addr;
+    return lp_tid(me);
+}
+
+/* tgkill / tkill: スレッド（tid）へシグナル。tgid <= 0 なら tid だけで探す */
+long rv_linux_tgkill(struct rv_uproc *u, long tgid, long tid, long sig)
+{
+    int i;
+    if (sig < 0 || sig > 64 || tid <= 0) {
+        return -EINVAL;
+    }
+    (void)u;
+    for (i = 0; i < LPROC_MAX; i++) {
+        struct lproc *t = &procs[i];
+        if (t->state == LP_RUN && lp_tid(t) == tid && (tgid <= 0 || t->pid == tgid)) {
+            if (sig != 0) {
+                post_signal(t, (int)sig);
+            }
+            return 0;
+        }
+    }
+    return -ESRCH;
+}
+
+/* mmap / munmap / brk の排他（スレッドが同じページ表を触るため）。スレッドを作る前は何もしない */
+int rv_linux_mm_lock(void)
+{
+    if (!rv_linux_mt) {
+        return 0;
+    }
+    return tk_loc_mtx(mm_mtx, TMO_FEVR) == E_OK;
+}
+
+void rv_linux_mm_unlock(int held)
+{
+    if (held) {
+        tk_unl_mtx(mm_mtx);
+    }
 }

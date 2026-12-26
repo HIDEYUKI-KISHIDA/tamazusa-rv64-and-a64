@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.16)
+project(tamazusa-home CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+find_package(Qt6 REQUIRED COMPONENTS Widgets)
+add_executable(home main.cpp icons.qrc)
+target_link_libraries(home PRIVATE Qt6::Widgets)
+option(TAMAZUSA_FB "Tamazusa linuxfb build" OFF)
+if(TAMAZUSA_FB)
+  target_compile_definitions(home PRIVATE TAMAZUSA_FB)
+  qt_import_plugins(home INCLUDE Qt6::QLinuxFbIntegrationPlugin)
+endif()
+
+# Wayland(合成役 tzcomp の上の 1 枚の窓として動かす)。TAMAZUSA_WL=ON のとき、linuxfb のほかに Qt の Wayland クライアントを組み込む
+option(TAMAZUSA_WL "Tamazusa Wayland client build" OFF)
+if(TAMAZUSA_WL)
+  find_package(Qt6 REQUIRED COMPONENTS WaylandClient)
+  qt_import_plugins(home INCLUDE Qt6::QLinuxFbIntegrationPlugin Qt6::QWaylandIntegrationPlugin Qt6::QWaylandXdgShellIntegrationPlugin)   # 使うほうは QT_QPA_PLATFORM で選ぶ
+  set(WL_PREFIX "/tmp/wl/prefix" CACHE PATH "libwayland/xkbcommon prefix")
+  target_link_libraries(home PRIVATE Qt6::WaylandClient ${WL_PREFIX}/lib/libwayland-client.a ${WL_PREFIX}/lib/libffi.a ${WL_PREFIX}/lib/libxkbcommon.a)
+endif()

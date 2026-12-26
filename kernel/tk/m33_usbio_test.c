@@ -57,6 +57,10 @@ int m33_run_usbio_test(void)
     int64_t a, b, s1, s2;
 
     uart_puts("\r\n[M33] USB I/O board (USB serial + Firmata) test\r\n");
+#ifdef TEL_MODEM
+    uart_puts("[M33] SKIP (MODEM=1: the USB serial is the phone modem; see M66)\r\n");
+    return 1;
+#endif
     if (!rv_usb_present() || !rv_usbser_on()) {
         uart_puts("[M33] SKIP (no USB serial: QEMU without usb-serial)\r\n");
         return 1;

@@ -17,7 +17,51 @@ TRON Forum 公式の BSP ではない。
 上流はビルド時に別途リンクする [T-Kernel 2.0](https://github.com/tron-forum/tkernel_2)（本ツリーに同梱しない）。
 
 **Author:** Hideyuki Kishida  
-**Licenses:** [LICENSE](LICENSE) (MIT。T88-BASIC を除く) / T88-BASIC は PolyForm Noncommercial 1.0.0（商用利用不可、[user/windows/LICENSE.txt](user/windows/LICENSE.txt)） / [NOTICE](NOTICE) (T-Kernel 2.0, T-License 2.2) / [docs/licenses/OFL-1.1.txt](docs/licenses/OFL-1.1.txt) (画面の文字 `kernel/gui/font16.c`。GNU Unifont から作成、SIL Open Font License 1.1)
+**Licenses:** [LICENSE](LICENSE) (MIT。T88-BASIC と `apps/calculator`(GPL v2)を除く) / T88-BASIC は PolyForm Noncommercial 1.0.0（商用利用不可、[user/windows/LICENSE.txt](user/windows/LICENSE.txt)） / [NOTICE](NOTICE) (T-Kernel 2.0, T-License 2.2) / [docs/licenses/OFL-1.1.txt](docs/licenses/OFL-1.1.txt) (画面の文字 `kernel/gui/font16.c`。GNU Unifont から作成、SIL Open Font License 1.1)
+
+
+---
+
+## 最初に読む(v0.1.1 AArch64 プレビュー)
+
+**まず動画を見てください。** QEMU の上で、スマホ形式のホーム画面とアプリ(連絡先、電卓、カレンダー、ToDo、メモ、時計、電話(試験表示のみ)、設定、T88-BASIC、X68000 画面)が動く様子を録画したものです。リリースページの `tamazusa-a64-preview-demo.mp4`(約 1 分 9 秒)です。
+
+**この版について**
+
+- AArch64(64 ビット)版は、作者が自分で移植したものです。公式の T-Kernel 2.0 は 32 ビット向けで、64 ビット版は公式にありません。TRON Forum の公式の BSP でも、製品でもありません。
+- 公式の T-Kernel 2.0 のソースは、このリポジトリに含めていません。ビルドするときに、公式の場所から取得します。
+
+| 版 | 内容 |
+|----|------|
+| v0.1.0(2026-11-22) | 最初の公開。ソースのみ |
+| **v0.1.1(プレリリース)** | AArch64 のプレビュー。ソースと、QEMU 上の動作を録画した動画。実行ファイルとディスクイメージは配布しない |
+| v0.2.0(予定) | 有線 LAN と lwIP が動いたら出す。Wi-Fi は、技適つきの機器が用意できてから、別の版にする |
+
+**できること・できないこと**
+
+| | |
+|---|---|
+| 見られる | 動画で、上のホーム画面とアプリの動き |
+| 開発者ができる | ソースからビルドして QEMU で起動し、試験(M5〜)の結果が**文字で**流れるのを確かめる |
+| まだできない | ホーム画面を、自分の PC で再現すること(ディスクイメージを配布していないため)。ビルドしても、スマホの画面は出ません |
+| 未確認 | 実機(Orange Pi 4 Pro など)での動作、実機での速度 |
+| 既知の失敗 | QEMU での試験 M56、M58〜M63、M67、M68。GUI 付きの実行では M28 も失敗することがある。いずれも原因は調査中 |
+
+**開発者向け: ソースからビルドする(画面は出ません)**
+
+次の手順は、作者の環境(Ubuntu / WSL2)で確かめたものです。実行すると、**試験の結果が文字で流れるだけ**で、スマホの画面は出ません。試験のうち、上の「既知の失敗」は、失敗と表示されます。QEMU は x86_64 の PC 上で AArch64 を真似るため、動きは遅いです。
+
+Linux(Debian / Ubuntu)、または Windows の WSL2(Ubuntu):
+
+```bash
+sudo apt-get install -y gcc-aarch64-linux-gnu qemu-system make python3 e2fsprogs git
+git clone https://github.com/HIDEYUKI-KISHIDA/tamazusa-rv64-and-a64.git
+git clone https://github.com/tron-forum/tkernel_2.git       # T-Kernel 2.0(本リポジトリには含まれません。T-License 2.2)
+cd tamazusa-rv64-and-a64
+make -f Makefile.a64 TKERNEL2_ROOT=../tkernel_2 run
+```
+
+終了は **Ctrl+A** → **x**。macOS と、WSL2 を使わない Windows は、確認していません。
 
 ---
 
@@ -50,6 +94,17 @@ QEMU 終了: **Ctrl+A** → **x**
 | **TK2 + M5（S-mode）** | `make TK2=1 SMODE=1` / `make TK2=1 SMODE=1 qemu` | 構成 B: OpenSBI → S-mode（`0x80200000`）、`build/tk2-rv64-tk-smode.elf` |
 
 ---
+
+## T-License 2.2 利用表示
+
+This product uses the T-Kernel 2.0 source code under the T-License 2.2 of TRON Forum (www.tron.org).
+
+本製品は、トロンフォーラム(www.tron.org)の T-License 2.2 に基づき T-Kernel 2.0 ソースコードを利用しています。
+
+- このリポジトリには、T-Kernel 2.0 のソースコードは含まれていません。ビルドのとき、利用者が公式の `tkernel_2` から取得したものを使います。
+- 移植の部分(`kernel/sysdepend` など)は、このリポジトリの作者が書いたものです。TRON フォーラム公式の BSP ではありません。
+- T-License 2.2 の正文は、公式の `tkernel_2` の `docs/TEF000-219-200401.pdf` にあります。
+- T-Kernel および TRON は、トロンフォーラムの商標です。
 
 ## T-Kernel 2.0 ソース（正本・共通）
 

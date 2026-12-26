@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.16)
+project(tamazusa-calculator CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_AUTOMOC ON)
+find_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Widgets)
+find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Widgets)
+add_library(calc_engine STATIC calc_engine.cpp unit_converter.cpp)
+add_executable(calculator main.cpp)
+target_link_libraries(calculator calc_engine Qt${QT_VERSION_MAJOR}::Widgets)
+add_executable(calc_engine_test calc_engine.cpp unit_converter.cpp test.cpp)
+# Tamazusa(linuxfb・静的 Qt)用: -DTAMAZUSA_FB=ON で、フォント読み込み・全画面・試験用の出力が入る
+option(TAMAZUSA_FB "Tamazusa linuxfb build" OFF)
+if(TAMAZUSA_FB)
+  target_compile_definitions(calculator PRIVATE TAMAZUSA_FB)
+  qt_import_plugins(calculator INCLUDE Qt6::QLinuxFbIntegrationPlugin)
+endif()
+
+# Wayland(合成役 tzcomp の上の 1 枚の窓として動かす)。TAMAZUSA_WL=ON のとき、linuxfb のほかに Qt の Wayland クライアントを組み込む
+option(TAMAZUSA_WL "Tamazusa Wayland client build" OFF)
+if(TAMAZUSA_WL)
+  find_package(Qt6 REQUIRED COMPONENTS WaylandClient)
+  qt_import_plugins(calculator INCLUDE Qt6::QLinuxFbIntegrationPlugin Qt6::QWaylandIntegrationPlugin Qt6::QWaylandXdgShellIntegrationPlugin)   # 使うほうは QT_QPA_PLATFORM で選ぶ
+  set(WL_PREFIX "/tmp/wl/prefix" CACHE PATH "libwayland/xkbcommon prefix")
+  target_link_libraries(calculator Qt6::WaylandClient ${WL_PREFIX}/lib/libwayland-client.a ${WL_PREFIX}/lib/libffi.a ${WL_PREFIX}/lib/libxkbcommon.a)
+endif()

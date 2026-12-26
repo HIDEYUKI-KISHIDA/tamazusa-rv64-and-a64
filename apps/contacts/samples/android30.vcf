@@ -1,0 +1,14 @@
+BEGIN:VCARD
+VERSION:3.0
+N:佐藤;花子;;;
+FN:佐藤花子
+X-PHONETIC-FIRST-NAME:はなこ
+X-PHONETIC-LAST-NAME:さとう
+TEL;TYPE=CELL:08011112222
+TEL;TYPE=HOME:0742-00-0000
+EMAIL;TYPE=HOME:hanako@example.jp
+ADR;TYPE=WORK:;;春日野町1;奈良市;奈良県;630-8212;日本
+ORG:奈良商事;営業部
+BDAY:1992-02-29
+X-ANDROID-CUSTOM:vnd.android.cursor.item/nickname;ハナ;1;;;;;;;;;;;;;
+END:VCARD

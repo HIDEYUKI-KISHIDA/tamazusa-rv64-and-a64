@@ -322,8 +322,13 @@ void iomgr_init(void)
     uart_puts(". Outputs are off until ESTOP 0\r\n");
     ready = 1;
     {
+#ifdef TEL_MODEM
+        extern void telephony_init(void);
+        telephony_init();                   /* MODEM=1: USB シリアルを、Firmata の代わりにモデム（通話）に使う */
+#else
         extern void firmata_init(void);
         firmata_init();                     /* USB の I/O ボードがつながったら usbio として加わる */
+#endif
     }
     {
         extern void som_pins_init(void);

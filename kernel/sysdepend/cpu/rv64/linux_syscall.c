@@ -33,7 +33,16 @@ extern void uart_puts(const char *s);
 extern int  rv_linux_fs_syscall(struct rv_uproc *p, long nr, const uint64_t *a, long *ret);
 extern int  rv_linux_mm_syscall(struct rv_uproc *p, long nr, const uint64_t *a, long *ret);
 extern int  rv_linux_cred_syscall(struct rv_uproc *p, long nr, const uint64_t *a, long *ret);
-extern long rv_linux_clone(struct rv_uproc *u, const uint64_t *f, unsigned long flags, uintptr_t newsp);
+extern long rv_linux_clone(struct rv_uproc *u, const uint64_t *f, unsigned long flags, uintptr_t newsp,
+                           uintptr_t ptid, uintptr_t tls, uintptr_t ctid);
+extern long rv_linux_futex(struct rv_uproc *u, uintptr_t uaddr, int op, uint32_t val,
+                           uintptr_t utime, uintptr_t uaddr2, uint32_t val3);
+extern long rv_linux_gettid(struct rv_uproc *u);
+extern long rv_linux_set_tid_address(struct rv_uproc *u, uintptr_t addr);
+extern long rv_linux_tgkill(struct rv_uproc *u, long tgid, long tid, long sig);
+extern void rv_linux_exit_group(struct rv_uproc *u, long code);
+extern int  rv_linux_mm_lock(void);
+extern void rv_linux_mm_unlock(int held);
 extern long rv_linux_execve(struct rv_uproc *u, uint64_t *f, uintptr_t upath, uintptr_t uargv, uintptr_t uenvp);
 extern long rv_linux_wait4(struct rv_uproc *u, long pid, uintptr_t ustatus, long options);
 extern int  rv_linux_getppid(struct rv_uproc *u);
@@ -136,7 +145,11 @@ static int64_t rtc_base_ns = -1;            /* RTC を読んだときの日時 �
 static void rtc_init(void)
 {
     uint64_t ns, t;
-#if defined(__aarch64__)
+#if defined(BOARD_A733)
+    rtc_base_ns = 0;                /* 時計の駆動プログラムはまだない（起動からの時間のまま） */
+    (void)ns; (void)t;
+    return;
+#elif defined(__aarch64__)
     /* AArch64 の QEMU virt の RTC は PL031（0x0901_0000）。RTCDR（0 番地）が 1970 年からの秒 */
     volatile uint32_t *rtc = (volatile uint32_t *)RV_IO(0x09010000UL);
     t = RV_RDTIME();
@@ -178,44 +191,73 @@ int64_t rv_now_unix_ms(void)
     return (rtc_base_ns + (int64_t)(t * (1000000000UL / TICKS_PER_SEC))) / 1000000LL;
 }
 
-static long sys_clock_gettime(long clk, uintptr_t uts)
+/* 時計 clk の「いま」（ナノ秒）。CLOCK_REALTIME は日付と時刻、それ以外は起動からの時間 */
+static int64_t clock_now_ns(long clk)
 {
-    uint64_t t;
-    struct lnx_timespec ts;
-    int64_t ns;
-
-    t = RV_RDTIME();
-    ns = (int64_t)(t * (1000000000UL / TICKS_PER_SEC));
-    if (clk == 0) {                         /* CLOCK_REALTIME: 日付と時刻 */
+    uint64_t t = RV_RDTIME();
+    int64_t ns = (int64_t)(t * (1000000000UL / TICKS_PER_SEC));
+    if (clk == 0) {
         if (rtc_base_ns < 0) {
             rtc_init();
         }
         ns += rtc_base_ns;
     }
+    return ns;
+}
+
+static long sys_clock_gettime(long clk, uintptr_t uts)
+{
+    struct lnx_timespec ts;
+    int64_t ns = clock_now_ns(clk);
+
     ts.sec = ns / 1000000000LL;
     ts.nsec = ns % 1000000000LL;
     return rv_user_copy_out(uts, &ts, sizeof(ts)) == 0 ? 0 : -EFAULT;
 }
 
-static long sys_nanosleep(uintptr_t ureq)
+/*
+ * clock_nanosleep（musl の nanosleep・usleep・sleep が使う）。flags の TIMER_ABSTIME(1) なら絶対時刻。
+ * 眠っている間にシグナルが来たら -EINTR（相対のときは、残りを urem へ書く）。
+ * CPU 時間の時計（2・3）は眠れないので -EINVAL。
+ */
+static long sys_clock_nanosleep(long clk, long flags, uintptr_t ureq, uintptr_t urem)
 {
     struct lnx_timespec ts;
+    int64_t req_ns;
+    uint64_t t0, t, end;
     unsigned long ms;
 
+    if (clk == 2 || clk == 3 || clk < 0 || clk > 11) {
+        return -EINVAL;
+    }
     if (rv_user_copy_in(&ts, ureq, sizeof(ts)) != 0) {
         return -EFAULT;
     }
     if (ts.sec < 0 || ts.nsec < 0 || ts.nsec >= 1000000000L) {
         return -EINVAL;
     }
-    ms = (unsigned long)ts.sec * 1000UL + (unsigned long)(ts.nsec + 999999) / 1000000UL;
+    req_ns = ts.sec * 1000000000LL + ts.nsec;
+    if (flags & 1) {                                /* TIMER_ABSTIME: いままでの差だけ眠る */
+        req_ns -= clock_now_ns(clk == 0 ? 0 : 1);
+        if (req_ns < 0) {
+            req_ns = 0;
+        }
+    }
+    ms = (unsigned long)((req_ns + 999999) / 1000000);
     if (ms > 0) {
         /* 眠っている間にシグナルが来たら -EINTR（起床要求で早く起きたら、残りをまた眠る） */
-        uint64_t t0, t, end;
         t0 = RV_RDTIME();
         end = t0 + ms * (TICKS_PER_SEC / 1000);
         for (;;) {
             if (rv_linux_sig_interrupt()) {
+                if (!(flags & 1) && urem != 0) {
+                    uint64_t left = (end > RV_RDTIME()) ? end - RV_RDTIME() : 0;
+                    struct lnx_timespec rem;
+                    left = left * (1000000000UL / TICKS_PER_SEC);
+                    rem.sec = (int64_t)(left / 1000000000ULL);
+                    rem.nsec = (int64_t)(left % 1000000000ULL);
+                    rv_user_copy_out(urem, &rem, sizeof(rem));
+                }
                 return -EINTR;
             }
             t = RV_RDTIME();
@@ -226,6 +268,25 @@ static long sys_nanosleep(uintptr_t ureq)
         }
     }
     return 0;
+}
+
+static long sys_nanosleep(uintptr_t ureq, uintptr_t urem)
+{
+    return sys_clock_nanosleep(1, 0, ureq, urem);
+}
+
+/*
+ * sched_getaffinity: CPU は 1 つ（番号 0）。マスクは 8 バイト書き、書いたバイト数を返す
+ * （Linux と同じ。size が 8 未満なら -EINVAL）。
+ */
+static long sys_sched_getaffinity(long size, uintptr_t umask)
+{
+    uint64_t m = 1;
+
+    if (size < 8 || (size & 7) != 0) {
+        return -EINVAL;
+    }
+    return rv_user_copy_out(umask, &m, sizeof(m)) == 0 ? 8 : -EFAULT;
 }
 
 static void put_field(char *dst, const char *s)
@@ -384,17 +445,21 @@ static int linux_syscall2(struct rv_uproc *p, uint64_t *f)
     }
 
     switch (nr) {
-    case LNX_exit:
     case LNX_exit_group:
+        rv_linux_exit_group(p, (long)(a0 & 0xff));     /* スレッドがいれば、グループ全体を終わらせる */
+        /* fall through */
+    case LNX_exit:
         f[TF_A0] = a0 & 0xff;               /* 終了コード（Linux と同じく下位 8 ビット） */
         return 1;
-    case LNX_set_tid_address: r = rv_uproc_pid(p); break;
+    case LNX_set_tid_address: r = rv_linux_set_tid_address(p, (uintptr_t)a0); break;
     case LNX_set_robust_list: r = 0; break;
     case LNX_futex:
-        /* 第 1 段はスレッド 1 本: 待ち（FUTEX_WAIT）は値が変わったものとして戻り、起こし（WAKE）は 0 */
-        r = ((a1 & 0x7f) == 0) ? -EAGAIN : 0;
+        r = rv_linux_futex(p, (uintptr_t)a0, (int)a1, (uint32_t)a2, (uintptr_t)a3, (uintptr_t)a4,
+                           (uint32_t)f[TF_A0 + 5]);
         break;
-    case LNX_nanosleep:     r = sys_nanosleep((uintptr_t)a0); break;
+    case LNX_nanosleep:     r = sys_nanosleep((uintptr_t)a0, (uintptr_t)a1); break;
+    case 115:               r = sys_clock_nanosleep((long)a0, (long)a1, (uintptr_t)a2, (uintptr_t)a3); break;   /* clock_nanosleep */
+    case 123:               r = sys_sched_getaffinity((long)a1, (uintptr_t)a2); break;                          /* sched_getaffinity */
     case LNX_clock_gettime: r = sys_clock_gettime((long)a0, (uintptr_t)a1); break;
     case LNX_sched_yield:   r = 0; break;
     case LNX_rt_sigaction:   r = rv_linux_sigaction(p, (long)a0, (uintptr_t)a1, (uintptr_t)a2, (long)a3); break;
@@ -402,8 +467,8 @@ static int linux_syscall2(struct rv_uproc *p, uint64_t *f)
     case LNX_rt_sigpending:  r = rv_linux_sigpending(p, (uintptr_t)a0); break;
     case LNX_rt_sigsuspend:  r = rv_linux_sigsuspend(p, (uintptr_t)a0, (long)a1); break;
     case LNX_kill:           r = rv_linux_kill(p, (long)a0, (long)a1); break;
-    case LNX_tkill:          r = rv_linux_kill(p, (long)a0, (long)a1); break;     /* スレッド = プロセス */
-    case LNX_tgkill:         r = rv_linux_kill(p, (long)a1, (long)a2); break;
+    case LNX_tkill:          r = rv_linux_tgkill(p, 0, (long)a0, (long)a1); break;
+    case LNX_tgkill:         r = rv_linux_tgkill(p, (long)a0, (long)a1, (long)a2); break;
     case LNX_uname:         r = sys_uname((uintptr_t)a0); break;
     case 71:                r = -EINVAL; break;
     /* uid・gid（143〜159・174〜177）は linux_proc.c の rv_linux_cred_syscall が先に受ける */
@@ -428,10 +493,10 @@ static int linux_syscall2(struct rv_uproc *p, uint64_t *f)
             : (long)(t / (TICKS_PER_SEC / 100));
         break;
     }     /* sendfile: 使えないと返せば、read と write で写してくれる */
-    case LNX_getpid:
-    case LNX_gettid:        r = rv_uproc_pid(p); break;
+    case LNX_getpid:        r = rv_uproc_pid(p); break;
+    case LNX_gettid:        r = rv_linux_gettid(p); break;
     case LNX_getppid:       r = rv_linux_getppid(p); break;
-    case LNX_clone:         r = rv_linux_clone(p, f, (unsigned long)a0, (uintptr_t)a1); break;
+    case LNX_clone:         r = rv_linux_clone(p, f, (unsigned long)a0, (uintptr_t)a1, (uintptr_t)a2, (uintptr_t)a3, (uintptr_t)a4); break;
     case LNX_execve:        r = rv_linux_execve(p, f, (uintptr_t)a0, (uintptr_t)a1, (uintptr_t)a2); break;
     case LNX_wait4:         r = rv_linux_wait4(p, (long)a0, (uintptr_t)a1, (long)a2); break;
     case LNX_prctl:         r = 0; break;           /* PR_SET_NAME など: 受け付けるだけ */
@@ -441,17 +506,29 @@ static int linux_syscall2(struct rv_uproc *p, uint64_t *f)
     case LNX_getsid:        r = rv_linux_getsid(p, (long)a0); break;
     case LNX_setsid:        r = rv_linux_setsid(p); break;
     case LNX_sigaltstack:   r = 0; break;
-    case LNX_brk:           r = (long)rv_linux_brk(p, (uintptr_t)a0); break;
+    case LNX_brk: {
+        int mm = rv_linux_mm_lock();
+        r = (long)rv_linux_brk(p, (uintptr_t)a0);
+        rv_linux_mm_unlock(mm);
+        break;
+    }
     case LNX_mmap:
         if (!(a3 & MAP_ANONYMOUS) || (long)a4 != -1) {
             r = -ENOSYS;                /* ファイルの mmap は後の段 */
             report_enosys(nr);
         } else {
+            int mm = rv_linux_mm_lock();
             uintptr_t va = rv_linux_mmap_anon(p, (size_t)a1);
+            rv_linux_mm_unlock(mm);
             r = va ? (long)va : -ENOMEM;
         }
         break;
-    case LNX_munmap:        r = rv_linux_munmap(p, (uintptr_t)a0, (size_t)a1); break;
+    case LNX_munmap: {
+        int mm = rv_linux_mm_lock();
+        r = rv_linux_munmap(p, (uintptr_t)a0, (size_t)a1);
+        rv_linux_mm_unlock(mm);
+        break;
+    }
     case LNX_mprotect:
     case LNX_madvise:       r = 0; break;
     case LNX_prlimit64:     r = sys_prlimit64((long)a0, (long)a1, (uintptr_t)a2, (uintptr_t)a3); break;

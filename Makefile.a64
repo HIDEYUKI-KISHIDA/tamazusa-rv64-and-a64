@@ -9,6 +9,7 @@
 #   make -f Makefile.a64 run      … QEMU で動かす（試験が終わると PSCI で QEMU を終える）
 #   make -f Makefile.a64 run EL2=1 … EL2 から降りて起動する場合（実機の U-Boot と同じ入り方）
 #   make -f Makefile.a64 run RUN_SH=1 TEST_EXIT=0 … 試験のあと bash を使う（exit で戻る）
+#   make -f Makefile.a64 run PHONE=1 GUI=1 … 試験を飛ばして、縦長のスマートフォンの画面で動かす（QEMU の窓をマウスで押す。ESC で終わる）。窓が出ないときは QDISPLAY=sdl
 #   make -f Makefile.a64 clean
 #
 #   make -f Makefile.a64 BOARD=a733 … 実機 Orange Pi 4 Pro（Allwinner A733）用。build-a733/Image ができる
@@ -21,6 +22,19 @@ SIZE    := $(CROSS)size
 TEST_EXIT ?= 1
 EL2       ?= 0
 RUN_SH    ?= 0
+PHONE     ?= 0
+# MODEM=1: USB シリアルを、Firmata の代わりに電話のモデム(tools/modem_sim.py の模擬)につなぐ。通話は /dev/tel で操作する。既定は 0（今までどおり）
+MODEM     ?= 0
+QDISPLAY  ?= gtk,zoom-to-fit=on
+# 音: GUI=1 のときだけ、パソコンの音の仕組みを pa（WSLg・PulseAudio）→ pipewire の順に探す。なければ none（鳴らない）。
+# 試験（GUI なし）は none のまま。QEMU_AUDIO=none で消せる
+QEMU_AUDIO ?= $(if $(filter 1,$(GUI)),$(or $(shell \
+    if qemu-system-aarch64 -audiodev help 2>/dev/null | grep -qx pa; then \
+      if command -v pactl >/dev/null 2>&1; then timeout 3 pactl info >/dev/null 2>&1 && echo pa; else echo pa; fi; \
+    elif qemu-system-aarch64 -audiodev help 2>/dev/null | grep -qx pipewire; then echo pipewire; fi),none),none)
+ifeq ($(GUI),1)
+  $(info 音の出口: $(QEMU_AUDIO)  (none なら鳴らない。WSLg の音が止まっているときは、PowerShell で wsl --shutdown のあと開き直す))
+endif
 BOARD     ?= virt
 
 TKERNEL2_ROOT ?= ../../archive/tkernel_2-master
@@ -120,12 +134,21 @@ SRCS_FULL := \
     $(wildcard kernel/sysdepend/cpu/rv64/linux_*.c) \
     kernel/sysdepend/cpu/rv64/usys_console.c \
     kernel/sysdepend/cpu/rv64/usys_file.c \
-    $(sort $(wildcard kernel/tk/m1[3-9]_*.c kernel/tk/m2[0-9]_*.c kernel/tk/m3[0-9]_*.c))
+    $(sort $(wildcard kernel/tk/m1[3-9]_*.c kernel/tk/m2[0-9]_*.c kernel/tk/m3[0-9]_*.c kernel/tk/m4[0-9]_*.c kernel/tk/m5[0-9]_*.c kernel/tk/m6[0-9]_*.c kernel/tk/m7[0-9]_*.c))
 ifeq ($(BOARD),a733)
-SRCS_C := $(filter-out kernel/sysdepend/device/virt_a64/uart_pl011.c kernel/sysdepend/device/virt_a64/devinit.c,$(SRCS_C)) \
-          kernel/sysdepend/device/a733/uart_16550.c kernel/sysdepend/device/a733/devinit.c
+# 実機: QEMU 専用の装置は入れない。ディスクはメモリの上（ramdisk.c）、ない装置は nodev.c が答える
+A733_NOT  := virtio_blk virtio_net virtio_snd virtio_gpu pci_virt
+SRCS_C := $(filter-out kernel/sysdepend/device/virt_a64/uart_pl011.c kernel/sysdepend/device/virt_a64/devinit.c \
+            $(addsuffix .c,$(addprefix kernel/sysdepend/device/virt_rv64/,$(A733_NOT))),$(SRCS_C) $(SRCS_FULL)) \
+          kernel/sysdepend/device/a733/uart_16550.c kernel/sysdepend/device/a733/devinit.c \
+          kernel/sysdepend/device/a733/led.c kernel/sysdepend/device/a733/fbcon.c \
+          kernel/sysdepend/device/a733/ramdisk.c kernel/sysdepend/device/a733/nodev.c \
+          kernel/sysdepend/device/a733/meminfo.c
 else
 SRCS_C += $(SRCS_FULL)
+endif
+ifeq ($(MODEM),1)
+SRCS_C += kernel/telephony/telephony.c kernel/telephony/telephony_usb.c kernel/telephony/telephony_dev.c
 endif
 SRCS_S += kernel/sysdepend/cpu/aarch64/user_mode.S kernel/tk/user/user_prog_a64.S kernel/tk/user/user_blobs_a64.S
 
@@ -142,14 +165,51 @@ INCLUDES := -Iinclude \
             -I$(TKERNEL2_ROOT)/include \
             -I$(TK_SRC_DIR)
 
+# Anthy（かな漢字変換）。tools/build_anthy_a64.sh で用意する。あるときだけディスクに入れ、M40 を試験に加える
+ANTHY_DIR := toolchain/anthy-a64
+ANTHY_BIN := $(wildcard $(ANTHY_DIR)/usr/bin/anthy-agent-unicode)
+# gui_server(Wayland の合成役)の試験。tools/build_guitest_a64.sh で用意する。あるときだけディスクに入れ、M41 を試験に加える
+GUITEST_BIN := $(wildcard toolchain/guitest-a64/guitest.elf)
+# スレッドの試験。tools/build_thrtest_a64.sh で用意する。あるときだけディスクに入れ、M42 を試験に加える
+THRTEST_BIN := $(wildcard toolchain/thrtest-a64/thrtest.elf)
+# 画面 /dev/fb0 の mmap の試験。tools/build_fbtest_a64.sh で用意する。あるときだけディスクに入れ、M43 を試験に加える
+FBTEST_BIN := $(wildcard toolchain/fbtest-a64/fbtest.elf)
+# Qt(linuxfb・静的)の試験。tools/build_qt_a64.sh の成果。あるときだけディスクに入れ、M44 を試験に加える
+QTTEST_BIN := $(wildcard toolchain/qttest-a64/qttest.elf)
+QTQML_BIN := $(wildcard toolchain/qtqml-a64/qmltest.elf)
+QTNET_BIN := $(wildcard toolchain/qtnet-a64/qtnet.elf)
+QTSHELL_BIN := $(wildcard toolchain/qtshell-a64/tzshell.elf)
+QTFONT := $(wildcard toolchain/qttest-a64/ipag.ttf)
+QTINPUT_BIN := $(wildcard toolchain/qttest-a64/qtinput.elf)
+QTWIDGETS_BIN := $(wildcard toolchain/qttest-a64/qtwidgets.elf)
+QTCALC_BIN := $(wildcard toolchain/qtcalc-a64/calculator.elf)
+QTDIALER_BIN := $(wildcard toolchain/qtdialer-a64/dialer.elf)
+QTSETTINGS_BIN := $(wildcard toolchain/qtsettings-a64/settings.elf)
+QTT88_BIN := $(wildcard toolchain/qtt88basic-a64/t88basic.elf)
+QTX68K_BIN := $(wildcard toolchain/qtx68k-a64/x68k.elf)
+QTCONTACTS_BIN := $(wildcard toolchain/qtcontacts-a64/contacts.elf)
+QTCONTACTS_SEED := $(wildcard toolchain/qtcontacts-a64/seed.vcf)
+QTMEMO_BIN := $(wildcard toolchain/qtmemo-a64/memo.elf)
+QTMEMO_SEED := $(wildcard toolchain/qtmemo-a64/seed-sjis.txt)
+QTCAL_BIN := $(wildcard toolchain/qtcal-a64/calendar.elf)
+QTCAL_SEED := $(wildcard toolchain/qtcal-a64/seed-cal.ics)
+QTTODO_BIN := $(wildcard toolchain/qttodo-a64/todo.elf)
+QTTODO_SEED := $(wildcard toolchain/qttodo-a64/seed-todo.ics)
+TZCOMP_BIN := $(wildcard toolchain/tzcomp-a64/tzcomp.elf)
+QTCLOCK_BIN := $(wildcard toolchain/qtclock-a64/clock.elf)
+QTCLOCK_SEED := $(wildcard toolchain/qtclock-a64/seed-clock.ics)
+QTHOME_BIN := $(wildcard toolchain/qthome-a64/home.elf)
+QTLAUNCH_BIN := $(wildcard toolchain/qthome-a64/tzlauncher.elf)
+
 CFLAGS := -march=armv8.2-a -mgeneral-regs-only -ffreestanding -fno-builtin -fno-pic \
           -fno-stack-protector -Wall -Wextra -O1 -g $(INCLUDES) \
           -include kernel/tk/port/config.h \
           -DM5B_TKERNEL -DTK2_TKERNEL -D_TEF_VIRT_A64_ -DTEF_VIRT_A64=1 -DBOARD_GIC_V3 \
-          -DTK2_TEST_EXIT=$(TEST_EXIT) -DTK2_MMU=1 -DTK2_RUN_SH=$(RUN_SH) \
-          $(if $(filter a733,$(BOARD)),-DTK2_LINUX=0 -DTK2_NO_DISK -DTK2_CORE_ONLY -DBOARD_A733,-DTK2_LINUX=1) -MMD -MP
+          $(if $(filter 1,$(MODEM)),-DTEL_MODEM -DTK2_M66=1) -DTK2_TEST_EXIT=$(TEST_EXIT) -DTK2_MMU=1 -DTK2_RUN_SH=$(RUN_SH) $(if $(filter 1,$(PHONE)),-DTK2_PHONE=1) $(if $(ANTHY_BIN),-DTK2_M40=1) $(if $(GUITEST_BIN),-DTK2_M41=1) $(if $(THRTEST_BIN),-DTK2_M42=1) $(if $(FBTEST_BIN),-DTK2_M43=1) $(if $(QTTEST_BIN),-DTK2_M44=1) $(if $(QTQML_BIN),-DTK2_M70=1) $(if $(QTNET_BIN),-DTK2_M71=1) $(if $(QTSHELL_BIN),-DTK2_M72=1) $(if $(and $(QTSHELL_BIN),$(QTHOME_BIN),$(QTCLOCK_BIN)),-DTK2_M73=1) $(if $(QTINPUT_BIN),-DTK2_M45=1) $(if $(QTWIDGETS_BIN),-DTK2_M46=1) $(if $(QTCALC_BIN),-DTK2_M47=1) $(if $(and $(QTDIALER_BIN),$(filter 0,$(MODEM))),-DTK2_M65=1) $(if $(QTSETTINGS_BIN),-DTK2_M67=1) $(if $(QTT88_BIN),-DTK2_M68=1) $(if $(QTX68K_BIN),-DTK2_M69=1) $(if $(QTCONTACTS_BIN),-DTK2_M48=1) $(if $(QTHOME_BIN),-DTK2_M49=1) $(if $(QTMEMO_BIN),-DTK2_M50=1) $(if $(QTCAL_BIN),-DTK2_M51=1) $(if $(QTTODO_BIN),-DTK2_M52=1) $(if $(QTCLOCK_BIN),-DTK2_M55=1) $(if $(QTMEMO_BIN),-DTK2_M56=1 -DTK2_M57=1) $(if $(and $(QTHOME_BIN),$(QTCLOCK_BIN)),-DTK2_M58=1) $(if $(TZCOMP_BIN),-DTK2_M59=1) $(if $(and $(TZCOMP_BIN),$(QTCLOCK_BIN)),-DTK2_M60=1 -DTK2_M61=1 $(if $(and $(QTHOME_BIN),$(QTCAL_BIN),$(QTCALC_BIN),$(QTCONTACTS_BIN),$(QTMEMO_BIN),$(QTTODO_BIN)),-DTK2_M62=1 -DTK2_M63=1)) $(if $(and $(QTMEMO_BIN),$(ANTHY_BIN)),-DTK2_M53=1 -DTK2_M54=1) \
+          $(if $(filter a733,$(BOARD)),-DTK2_LINUX=1 -DBOARD_A733 -mstrict-align,-DTK2_LINUX=1) -MMD -MP
 AFLAGS := $(CFLAGS) -include $(OFFSET_H)
-LDFLAGS := -nostdlib -T $(LDSCRIPT) -Wl,--gc-sections -Wl,-z,max-page-size=4096 -Wl,--no-warn-rwx-segments
+comma := ,
+LDFLAGS := -nostdlib -T $(LDSCRIPT) -Wl,--gc-sections -Wl,-z,max-page-size=4096 -Wl,--no-warn-rwx-segments $(if $(filter a733,$(BOARD)),-Wl$(comma)--defsym=__pagepool_min=0x49000000)
 
 QEMU_FLAGS = -machine virt,gic-version=3,highmem-ecam=off,virtualization=$(if $(filter 1,$(EL2)),on,off) \
               -cpu cortex-a76 -m 512M -nographic -kernel $(TARGET) \
@@ -157,8 +217,8 @@ QEMU_FLAGS = -machine virt,gic-version=3,highmem-ecam=off,virtualization=$(if $(
               -drive file=$(DISK_IMG),if=none,format=raw,id=hd0,readonly=on \
               -device virtio-blk-device,drive=hd0 \
               -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-device,netdev=n0 \
-              -audiodev none,id=snd0 -device virtio-sound-device,audiodev=snd0 \
-              -device virtio-gpu-device $(if $(filter 1,$(GUI)),,-display none) \
+              -audiodev $(QEMU_AUDIO),id=snd0 -device virtio-sound-device,audiodev=snd0 \
+              -device virtio-gpu-device $(if $(filter 1,$(GUI)),-display $(QDISPLAY),-display none) \
               -drive file=$(B)/data.img,if=none,format=raw,id=data0 -device virtio-blk-device,drive=data0 \
               -device qemu-xhci,id=xhci,p2=8,p3=4 -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0 \
               -drive file=$(B)/usb.img,if=none,format=raw,id=usb0 -device usb-storage,bus=xhci.0,drive=usb0 \
@@ -169,6 +229,12 @@ USBIO ?= $(if $(shell command -v python3 2>/dev/null),1,0)
 FIRMATA_SOCK ?= /tmp/tamazusa-firmata-a64-$(shell id -u).sock
 ifeq ($(USBIO),1)
   USBIO_ARGS := -chardev socket,id=fm0,path=$(FIRMATA_SOCK),server=on,wait=off -device usb-serial,chardev=fm0,bus=xhci.0
+endif
+# MODEM=1 のときは、USB シリアルをモデムの模擬につなぐ（Firmata の模擬は起こさない）
+MODEM_SOCK ?= /tmp/tamazusa-modem-a64-$(shell id -u).sock
+MODEM_CTL  ?= /tmp/tamazusa-modem-a64-$(shell id -u).ctl
+ifeq ($(MODEM),1)
+  USBIO_ARGS := -chardev socket,id=fm0,path=$(MODEM_SOCK),server=on,wait=off -device usb-serial,chardev=fm0,bus=xhci.0
 endif
 
 .PHONY: all run clean
@@ -193,7 +259,7 @@ $(B)/kernel/tk/user/user_blobs_a64.o: $(B)/user/hello.elf
 # Linux 用のプログラム（musl で静的リンク）。musl は tools/build_musl_a64.sh で用意する
 #   見つからなければ作らない（M18 は SKIP と表示）
 MUSL_GCC ?= $(firstword $(wildcard toolchain/musl-a64/bin/musl-gcc))
-LINUX_PROGS := hello_musl fpvec_test fstest proctest sigtest nettest ptytest basic wltest iotest
+LINUX_PROGS := hello_musl fpvec_test fstest proctest sigtest nettest ptytest basic wltest iotest anthyprobe
 ifneq ($(MUSL_GCC),)
 LINUX_ELFS := $(addprefix $(B)/user/,$(addsuffix .elf,$(LINUX_PROGS)))
 $(B)/user/basic.elf: user/linux/sjis_table.h include/vio_sim.h include/iomgr_core.h
@@ -211,12 +277,12 @@ BUSYBOX_LINKS := $(wildcard toolchain/busybox-a64/busybox.links)
 BASH_BIN      := $(wildcard toolchain/bash-a64/bash)
 DROPBEAR_BIN  := $(wildcard toolchain/dropbear-a64/dropbear)
 DISK_EXTRA    := $(if $(BUSYBOX_BIN),busybox.elf) $(if $(BUSYBOX_LINKS),busybox.links) $(if $(BASH_BIN),bash.elf) \
-                 $(if $(DROPBEAR_BIN),dropbear.elf dropbear.links)
+                 $(if $(DROPBEAR_BIN),dropbear.elf dropbear.links) $(if $(ANTHY_BIN),anthy.elf anthy) $(if $(GUITEST_BIN),guitest.elf) $(if $(TZCOMP_BIN),tzcomp.elf) $(if $(THRTEST_BIN),thrtest.elf) $(if $(FBTEST_BIN),fbtest.elf) $(if $(QTTEST_BIN),qttest.elf $(if $(QTFONT),ipag.ttf)) $(if $(QTQML_BIN),qmltest.elf) $(if $(QTNET_BIN),qtnet.elf) $(if $(QTSHELL_BIN),tzshell.elf) $(if $(QTINPUT_BIN),qtinput.elf) $(if $(QTWIDGETS_BIN),qtwidgets.elf) $(if $(QTCALC_BIN),calculator.elf) $(if $(QTCONTACTS_BIN),contacts.elf seed.vcf) $(if $(QTHOME_BIN),home.elf tzlauncher.elf tzalarm.elf) $(if $(QTMEMO_BIN),memo.elf seed-sjis.txt) $(if $(QTCAL_BIN),calendar.elf seed-cal.ics) $(if $(QTTODO_BIN),todo.elf seed-todo.ics) $(if $(QTCLOCK_BIN),clock.elf seed-clock.ics) $(if $(QTDIALER_BIN),dialer.elf) $(if $(QTSETTINGS_BIN),settings.elf) $(if $(QTT88_BIN),t88basic.elf) $(if $(QTX68K_BIN),x68k.elf)
 
 # 仮想ディスク（tar）: AArch64 用のユーザープログラムとテスト用のファイル
 DISK_IMG  := $(B)/disk.img
 DISK_ELFS := $(addprefix $(B)/user/,$(addsuffix .elf,$(USER_PROGS))) $(LINUX_ELFS)
-$(DISK_IMG): $(DISK_ELFS) user/disk/readme.txt user/disk/hello.sh user/disk/catself user/disk/sshd $(wildcard user/disk/etc/*) $(wildcard user/disk/bas/*) $(BUSYBOX_BIN) $(BUSYBOX_LINKS) $(BASH_BIN) $(DROPBEAR_BIN)
+$(DISK_IMG): $(DISK_ELFS) user/disk/readme.txt user/disk/hello.sh user/disk/catself user/disk/sshd $(wildcard user/disk/etc/*) $(wildcard user/disk/bas/*) $(BUSYBOX_BIN) $(BUSYBOX_LINKS) $(BASH_BIN) $(DROPBEAR_BIN) $(ANTHY_BIN) $(GUITEST_BIN) $(THRTEST_BIN) $(FBTEST_BIN) $(QTTEST_BIN) $(QTQML_BIN) $(QTNET_BIN) $(QTSHELL_BIN) $(QTFONT) $(QTINPUT_BIN) $(QTWIDGETS_BIN) $(QTCALC_BIN) $(QTCONTACTS_BIN) $(QTCONTACTS_SEED) $(QTHOME_BIN) $(QTLAUNCH_BIN) $(QTMEMO_BIN) $(QTMEMO_SEED) $(TZCOMP_BIN) $(QTCLOCK_BIN) $(QTCAL_BIN) $(QTTODO_BIN) $(QTDIALER_BIN) $(QTSETTINGS_BIN) $(QTT88_BIN) $(QTX68K_BIN)
 	rm -rf $(B)/diskroot && mkdir -p $(B)/diskroot
 	cp $(DISK_ELFS) user/disk/readme.txt user/disk/hello.sh user/disk/catself user/disk/sshd $(B)/diskroot/
 	chmod 755 $(B)/diskroot/hello.sh $(B)/diskroot/catself $(B)/diskroot/sshd
@@ -227,15 +293,43 @@ $(DISK_IMG): $(DISK_ELFS) user/disk/readme.txt user/disk/hello.sh user/disk/cats
 	$(if $(BASH_BIN),cp $(BASH_BIN) $(B)/diskroot/bash.elf)
 	$(if $(DROPBEAR_BIN),cp $(DROPBEAR_BIN) $(B)/diskroot/dropbear.elf)
 	$(if $(DROPBEAR_BIN),cp toolchain/dropbear-a64/dropbear.links $(B)/diskroot/)
+	$(if $(ANTHY_BIN),cp $(ANTHY_BIN) $(B)/diskroot/anthy.elf && mkdir -p $(B)/diskroot/anthy && cp $(ANTHY_DIR)/usr/share/anthy-unicode/anthy.dic $(ANTHY_DIR)/usr/share/anthy-unicode/typetab $(B)/diskroot/anthy/ && sed 's|/usr/share/anthy-unicode|/anthy|g' $(ANTHY_DIR)/etc/anthy-unicode.conf > $(B)/diskroot/anthy/anthy-unicode.conf)
+	$(if $(GUITEST_BIN),cp $(GUITEST_BIN) $(B)/diskroot/guitest.elf)
+	$(if $(THRTEST_BIN),cp $(THRTEST_BIN) $(B)/diskroot/thrtest.elf)
+	$(if $(FBTEST_BIN),cp $(FBTEST_BIN) $(B)/diskroot/fbtest.elf)
+	$(if $(QTTEST_BIN),cp $(QTTEST_BIN) $(B)/diskroot/qttest.elf)
+	$(if $(QTQML_BIN),cp $(QTQML_BIN) $(B)/diskroot/qmltest.elf)
+	$(if $(QTNET_BIN),cp $(QTNET_BIN) $(B)/diskroot/qtnet.elf)
+	$(if $(QTSHELL_BIN),cp $(QTSHELL_BIN) $(B)/diskroot/tzshell.elf; cp user/disk/weather.json $(B)/diskroot/weather.json; cp user/disk/schedule.json $(B)/diskroot/schedule.json)
+	$(if $(QTFONT),cp $(QTFONT) $(B)/diskroot/ipag.ttf)
+	$(if $(QTINPUT_BIN),cp $(QTINPUT_BIN) $(B)/diskroot/qtinput.elf)
+	$(if $(QTWIDGETS_BIN),cp $(QTWIDGETS_BIN) $(B)/diskroot/qtwidgets.elf)
+	$(if $(QTCALC_BIN),cp $(QTCALC_BIN) $(B)/diskroot/calculator.elf)
+	$(if $(QTDIALER_BIN),cp $(QTDIALER_BIN) $(B)/diskroot/dialer.elf)
+	$(if $(QTSETTINGS_BIN),cp $(QTSETTINGS_BIN) $(B)/diskroot/settings.elf)
+	$(if $(QTT88_BIN),cp $(QTT88_BIN) $(B)/diskroot/t88basic.elf)
+	$(if $(QTX68K_BIN),cp $(QTX68K_BIN) $(B)/diskroot/x68k.elf)
+	$(if $(QTCONTACTS_BIN),cp $(QTCONTACTS_BIN) $(B)/diskroot/contacts.elf; cp $(QTCONTACTS_SEED) $(B)/diskroot/seed.vcf)
+	$(if $(QTHOME_BIN),cp $(QTHOME_BIN) $(B)/diskroot/home.elf; cp $(QTLAUNCH_BIN) $(B)/diskroot/tzlauncher.elf; cp toolchain/qthome-a64/tzalarm.elf $(B)/diskroot/tzalarm.elf)
+	$(if $(QTMEMO_BIN),cp $(QTMEMO_BIN) $(B)/diskroot/memo.elf; cp $(QTMEMO_SEED) $(B)/diskroot/seed-sjis.txt)
+	$(if $(QTCAL_BIN),cp $(QTCAL_BIN) $(B)/diskroot/calendar.elf; cp $(QTCAL_SEED) $(B)/diskroot/seed-cal.ics)
+	$(if $(QTTODO_BIN),cp $(QTTODO_BIN) $(B)/diskroot/todo.elf; cp $(QTTODO_SEED) $(B)/diskroot/seed-todo.ics)
+	$(if $(TZCOMP_BIN),cp $(TZCOMP_BIN) $(B)/diskroot/tzcomp.elf)
+	$(if $(QTCLOCK_BIN),cp $(QTCLOCK_BIN) $(B)/diskroot/clock.elf; cp $(QTCLOCK_SEED) $(B)/diskroot/seed-clock.ics)
 	tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime=@0 \
 	  -C $(B)/diskroot -cf $@ $(notdir $(DISK_ELFS)) readme.txt hello.sh catself sshd etc bas $(DISK_EXTRA)
 
 ifeq ($(BOARD),a733)
-# U-Boot の booti で読む形（先頭に Linux の arm64 の見出し。reset.S）
-all: $(OFFSET_H) $(TARGET) $(B)/Image
+# 実機: U-Boot が uImage（bootm）で読む形。mkimage は u-boot-tools
+all: $(OFFSET_H) $(TARGET) $(B)/Image $(B)/tamazusa.uimg $(B)/boot.scr $(DISK_IMG) $(B)/disk.uimg
 $(B)/Image: $(TARGET)
 	$(CROSS)objcopy -O binary $< $@
-	@echo "Image: $@（SD カードの FAT の区画に置き、U-Boot で fatload して booti）"
+$(B)/tamazusa.uimg: $(B)/Image
+	mkimage -A arm -O linux -T kernel -C none -a 0x40200000 -e 0x40200000 -n Tamazusa -d $< $@
+$(B)/disk.uimg: $(DISK_IMG)
+	mkimage -A arm -O linux -T ramdisk -C none -n tamazusa-disk -d $< $@
+$(B)/boot.scr: tools/a733/boot-sd.cmd
+	mkimage -A arm -T script -C none -d $< $@
 else
 all: $(OFFSET_H) $(TARGET) $(DISK_IMG)
 endif
@@ -304,7 +398,8 @@ $(B)/usb.img:
 	printf 'TAMAZUSA USB MEMORY TEST IMAGE\n' | dd of=$@ conv=notrunc status=none
 
 run: all $(B)/data.img $(B)/usb.img
-	@if [ "$(USBIO)" = "1" ]; then rm -f $(FIRMATA_SOCK); python3 tools/firmata_sim.py $(FIRMATA_SOCK) > $(B)/firmata_sim.log 2>&1 & fi
+	@if [ "$(USBIO)" = "1" ] && [ "$(MODEM)" != "1" ]; then rm -f $(FIRMATA_SOCK); python3 tools/firmata_sim.py $(FIRMATA_SOCK) > $(B)/firmata_sim.log 2>&1 & fi
+	@if [ "$(MODEM)" = "1" ]; then rm -f $(MODEM_SOCK) $(MODEM_CTL); python3 tools/modem_sim.py $(MODEM_SOCK) $(MODEM_CTL) > $(B)/modem_sim.log 2>&1 & fi
 	qemu-system-aarch64 $(QEMU_FLAGS)
 
 clean:

@@ -1,0 +1,19 @@
+ホーム画面のアイコンの出どころとライセンス(元の SVG は icons/src にある)
+
+連絡先 contacts / 電卓 calc / カレンダー calendar / ToDo todo / メモ memo / 設定 settings
+  KDE Breeze アイコン (office-address-book, accessories-calculator, office-calendar, korg-todo, knotes, applications-system)
+  https://github.com/KDE/breeze-icons
+  Copyright (c) 2014 Uri Herrera and others
+  GNU Lesser General Public License version 3 or later
+  (LGPL 第5節の例外: このアートライブラリの要素を GUI で使う場合を含む)
+
+時計 clock
+  KClock (org.kde.kclock.svg) https://github.com/KDE/kclock
+  CC-BY-4.0  https://creativecommons.org/licenses/by/4.0/
+  Copyright 2020 Devin Lin  (作者の表示が必要)
+
+電話 phone
+  Plasma Dialer (dialer.svg) https://github.com/KDE/plasma-dialer
+  Copyright 2020 Mathis Bruechert  CC0-1.0 (権利放棄。自由に使える)
+
+PNG (96x96) は、上の SVG を rsvg-convert で変換したもの。

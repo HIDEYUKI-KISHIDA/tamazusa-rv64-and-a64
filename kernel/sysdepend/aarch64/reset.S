@@ -54,6 +54,38 @@ _start:
     b       .Lsecondary_wfi
 
 .Lprimary_core:
+#ifdef BOARD_A733
+    /* カーネルに入った目印: 最初に緑の LED（PB6）を点ける（led.c と同じ番地）。MMU はまだ off */
+    ldr     x1, =0x02000100         /* PB の使い方・データ（+0x10）の先頭 */
+    ldr     w2, [x1]
+    bic     w2, w2, #0x0f000000
+    orr     w2, w2, #0x01000000     /* PB6 を出力に */
+    str     w2, [x1]
+    ldr     w2, [x1, #0x10]
+    orr     w2, w2, #0x40           /* 点灯 */
+    str     w2, [x1, #0x10]
+    dsb     sy
+    /* U-Boot が Image を複写したあと、書いた分がデータキャッシュに残って本当のメモリに届いていないことがある
+     * （命令を取りに行くのはメモリ）。自分の領域をメモリへ書き出して捨て、命令キャッシュも捨てる。
+     * Linux の arm64 の起動も、Image の領域のキャッシュを扱う（head.S）。この処理の入れ方は独自 */
+    mrs     x5, ctr_el0
+    ubfx    x5, x5, #16, #4
+    mov     x4, #4
+    lsl     x4, x4, x5              /* データキャッシュの行の大きさ（バイト） */
+    ldr     x1, =_start
+    ldr     x2, =__bss_start
+    sub     x3, x4, #1
+    bic     x1, x1, x3
+.Lboot_flush:
+    dc      civac, x1
+    add     x1, x1, x4
+    cmp     x1, x2
+    b.lo    .Lboot_flush
+    dsb     sy
+    ic      iallu
+    dsb     sy
+    isb
+#endif
     /* --- CurrentEL 確認 --- */
     mrs     x0, CurrentEL
     and     x0, x0, #0xC          /* EL フィールドは [3:2] */
@@ -109,6 +141,20 @@ _start:
     msr     cnthctl_el2, x0
     /* cntvoff_el2: 仮想タイマオフセットをゼロに */
     msr     cntvoff_el2, xzr
+#ifdef BOARD_A733
+    /* 実機では EL2 のレジスタの初期値が決まっていない（Linux の arm64 の el2_setup.h にならう） */
+    mrs     x0, midr_el1
+    msr     vpidr_el2, x0           /* EL1 で読む MIDR */
+    mrs     x0, mpidr_el1
+    msr     vmpidr_el2, x0          /* EL1 で読む MPIDR（GIC の再配布器を探すのに使う） */
+    mov     x0, #0x33ff
+    msr     cptr_el2, x0            /* 浮動小数点などを EL2 に捕まえない */
+    msr     hstr_el2, xzr
+    msr     vttbr_el2, xzr
+    mrs     x0, pmcr_el0
+    ubfx    x0, x0, #11, #5
+    msr     mdcr_el2, x0
+#endif
     /* SPSR_EL2: EL1h + DAIF マスク */
     mov     x0, #PSR_EL1H_DAIF
     msr     spsr_el2, x0
@@ -117,6 +163,13 @@ _start:
     eret
 
 .Lel1_setup:
+#ifdef BOARD_A733
+    /* SCTLR_EL1 を決まった値にする（MMU・キャッシュは off、予約の 1 と SPAN）。
+     * U-Boot が 32 ビットで動いたあとの値は当てにできない */
+    ldr     x0, =0x30d50800         /* nTWI・nTWE も立てる（EL0 の WFI・WFE を捕まえない。Linux と同じ） */
+    msr     sctlr_el1, x0
+    isb
+#endif
     /* --- SP_EL1 を選択 --- */
     msr     spsel, #1
     isb

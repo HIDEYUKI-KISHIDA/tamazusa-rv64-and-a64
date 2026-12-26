@@ -76,7 +76,13 @@ void psci_probe(void)
 {
     uint32_t v;
 
+#ifdef BOARD_A733
+    /* A733 の BL31 は 64 ビットの OS を EL1 で起動する。呼び方はデバイスツリーのとおり SMC
+     * （入ってきた EL からは決められない。EL1 からの HVC は未定義命令になる） */
+    psci_info.smc = 1;
+#else
     psci_info.smc = boot_entry_el >= 2;
+#endif
     uart_puts("[psci] entered at EL");
     put_dec(boot_entry_el);
     uart_puts(psci_info.smc ? ", calling the firmware with SMC\r\n" : ", calling the firmware with HVC\r\n");

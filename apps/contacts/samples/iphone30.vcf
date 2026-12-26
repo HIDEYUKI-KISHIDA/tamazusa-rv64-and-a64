@@ -1,0 +1,29 @@
+BEGIN:VCARD
+VERSION:3.0
+PRODID:-//Apple Inc.//iPhone OS 17.0//EN
+N:山田;太郎;;;
+FN:山田 太郎
+X-PHONETIC-FIRST-NAME:タロウ
+X-PHONETIC-LAST-NAME:ヤマダ
+ORG:株式会社テスト;
+TITLE:課長
+item1.TEL;type=pref:090-1234-5678
+item1.X-ABLabel:_$!<Mobile>!$_
+TEL;type=WORK;type=VOICE:03-1111-2222
+TEL;type=CELL;type=VOICE;type=pref:090-9999-0000
+item2.EMAIL;type=INTERNET;type=pref:taro@example.com
+item2.X-ABLabel:メインアドレス
+item3.ADR;type=HOME;type=pref:;;1-2-3 Kasuga\, Chuo;奈良市;奈良県;630-0000;日本
+item3.X-ABADR:jp
+BDAY:1980-05-17
+NOTE:メモ行1\nメモ行2\, カンマ
+URL;type=pref:https://example.com/~taro
+X-SOCIALPROFILE;type=twitter;x-user=taro:x-apple:taro
+END:VCARD
+BEGIN:VCARD
+VERSION:3.0
+N:Smith;John;Q.;Dr.;Jr.
+FN:Dr. John Q. Smith Jr.
+TEL;TYPE=CELL:+1 (555) 010-0000
+NOTE:This is a very long note line that must be folded because it is longer than seventy-five octets, with Japanese こんにちは世界 inside it.
+END:VCARD

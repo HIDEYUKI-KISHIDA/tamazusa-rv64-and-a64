@@ -1,0 +1,9 @@
+BEGIN:VCARD
+VERSION:4.0
+FN:田中 次郎
+N:田中;次郎;;;
+TEL;VALUE=uri;TYPE="cell,voice":tel:+81-90-5555-6666
+EMAIL;TYPE=work:jiro@example.org
+BDAY:19750303
+PHOTO:data:image/jpeg;base64,/9j/4AAQSkZJRg==
+END:VCARD

@@ -15,5 +15,7 @@
 #define BOARD_TIMER_IRQ       30
 #define BOARD_KERNEL_LOAD     0x40200000UL
 #define BOARD_A733            1
+#define BOARD_PIO_BASE        0x02000000UL     /* pinctrl（緑の LED は PB6） */
+#define BOARD_TIMER_HZ        24000000UL
 
 #endif /* BOARD_HW_H */

@@ -1,0 +1,7 @@
+BEGIN:VCARD
+VERSION:3.0
+EMAIL:m@example.com
+FN:高橋 誠
+N:高橋;誠;;;
+TEL;TYPE=CELL:090-1
+END:VCARD

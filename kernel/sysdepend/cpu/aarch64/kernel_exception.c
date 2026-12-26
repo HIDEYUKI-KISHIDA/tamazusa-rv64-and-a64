@@ -102,12 +102,24 @@ int kernel_sync_exception_handler(uint64_t *f)
         rv_poweroff(0);
     }
 #endif
+#ifdef BOARD_A733
+    {
+        extern void a733_led_forever(int pass);
+        a733_led_forever(0);
+    }
+#endif
     return 0;
 }
 
 void kernel_bad_exception_handler(uint64_t *f)
 {
     dump("unexpected exception vector", f);
+#ifdef BOARD_A733
+    {
+        extern void a733_led_forever(int pass);
+        a733_led_forever(0);
+    }
+#endif
 }
 
 #if TK2_MMU
@@ -151,6 +163,10 @@ extern long rv_sys_spawn(uintptr_t upath, long arg, uintptr_t uargs);
 struct rv_uproc;
 extern struct rv_uproc *rv_linux_current(void);
 extern int rv_linux_syscall(struct rv_uproc *p, uint64_t *f);
+#endif
+
+#if TK2_LINUX
+extern long rv_compat_syscall(uint64_t nr, const uint64_t *f);
 #endif
 
 int rv_user_syscall(uint64_t *f)
@@ -210,6 +226,12 @@ int rv_user_syscall(uint64_t *f)
         f[TF_A0] = (uint64_t)(int64_t)tk_get_tid();
         return 0;
     default:
+#if TK2_LINUX
+        if (nr >= 0x100 && nr < 0x200) {
+            f[TF_A0] = (uint64_t)rv_compat_syscall(nr, f);   /* 互換プロセスの専用呼び出し（仕様書 5.6） */
+            return 0;
+        }
+#endif
         f[TF_A0] = (uint64_t)-1;        /* 未対応のシステムコール */
         return 0;
     }

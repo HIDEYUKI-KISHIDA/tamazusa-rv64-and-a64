@@ -167,8 +167,8 @@ static struct gpu_hdr *hdr(uint32_t type)
     return h;
 }
 
-/* 画面全体の四角 (x, y, w, h) を装置へ写して窓に出す。成功 1 */
-int virtio_gpu_show(unsigned x, unsigned y, unsigned w, unsigned h)
+/* 画面全体の四角 (x, y, w, h) を装置へ。mode 0 = 写して窓に出す、1 = 写すだけ、2 = 窓に出すだけ。成功 1 */
+static int gpu_part(unsigned x, unsigned y, unsigned w, unsigned h, int mode)
 {
     uint32_t *p;
     int me = tk_get_tid(), ok = 0;
@@ -185,16 +185,20 @@ int virtio_gpu_show(unsigned x, unsigned y, unsigned w, unsigned h)
         tk_dly_tsk(1);
     }
     gpu_lock_tid = me;
-    hdr(CMD_TRANSFER_TO_HOST_2D);
     p = (uint32_t *)(req + sizeof(struct gpu_hdr));
-    p[0] = x;                       /* rect */
-    p[1] = y;
-    p[2] = w;
-    p[3] = h;
-    *(uint64_t *)&p[4] = ((uint64_t)y * SCR_W + x) * 4;    /* offset（四角の左上） */
-    p[6] = RES_ID;
-    p[7] = 0;
-    if (command(sizeof(struct gpu_hdr) + 32)) {
+    ok = 1;
+    if (mode != 2) {
+        hdr(CMD_TRANSFER_TO_HOST_2D);
+        p[0] = x;                   /* rect */
+        p[1] = y;
+        p[2] = w;
+        p[3] = h;
+        *(uint64_t *)&p[4] = ((uint64_t)y * SCR_W + x) * 4;    /* offset（四角の左上） */
+        p[6] = RES_ID;
+        p[7] = 0;
+        ok = command(sizeof(struct gpu_hdr) + 32);
+    }
+    if (ok && mode != 1) {
         hdr(CMD_RESOURCE_FLUSH);
         p[0] = x;
         p[1] = y;
@@ -209,6 +213,12 @@ int virtio_gpu_show(unsigned x, unsigned y, unsigned w, unsigned h)
     }
     gpu_lock_tid = 0;
     return ok;
+}
+
+/* 画面全体の四角 (x, y, w, h) を装置へ写して窓に出す。成功 1 */
+int virtio_gpu_show(unsigned x, unsigned y, unsigned w, unsigned h)
+{
+    return gpu_part(x, y, w, h, 0);
 }
 
 /* 見つかって使える状態なら 1 */
@@ -340,6 +350,143 @@ long rv_fb_read(uint64_t off, uintptr_t ubuf, size_t len)
         len = (size_t)(FB_BYTES - off);
     }
     return rv_user_copy_out(ubuf, fb + off, len) == 0 ? (long)len : -EFAULT;
+}
+
+/* ---- 画面全体を、外のプログラム（Wayland の合成役など）に渡す（/dev/fb1）----
+ *   scr（1024×768、B G R X）を共有で写して、変わった四角を rv_fbx_flush で装置へ出す。
+ *   渡しているあいだは、デスクトップ（カーネル内の組み立て）は止まる。 */
+void *rv_fbx_base(void)
+{
+    return gpu_base != 0 ? (void *)scr : NULL;
+}
+
+unsigned long rv_fbx_size(void)
+{
+    return (unsigned long)SCR_W * SCR_H * 4;
+}
+
+void rv_fbx_geometry(unsigned *w, unsigned *h)
+{
+    *w = SCR_W;
+    *h = SCR_H;
+}
+
+void rv_fbx_acquire(void)
+{
+    desktop_external(1);
+}
+
+void rv_fbx_release(void)
+{
+    desktop_external(0);
+}
+
+/* 四角 [x, x+w) × [y, y+h) を装置へ。範囲は切り詰める。1 回を長くしないよう 48 行ずつ */
+long rv_fbx_flush(unsigned x, unsigned y, unsigned w, unsigned h)
+{
+    unsigned y0, y1;
+
+    if (gpu_base == 0) {
+        return -19;                                     /* ENODEV */
+    }
+    if (x >= SCR_W || y >= SCR_H || w == 0 || h == 0) {
+        return 0;
+    }
+    if (w > SCR_W - x) {
+        w = SCR_W - x;
+    }
+    if (h > SCR_H - y) {
+        h = SCR_H - y;
+    }
+    for (y0 = y; y0 < y + h; y0 += 48) {                /* 先に全部写して、窓に出すのは 1 回だけ（上から順に見えないように） */
+        y1 = y0 + 48 < y + h ? y0 + 48 : y + h;
+        gpu_part(x, y0, w, y1 - y0, 1);
+    }
+    gpu_part(x, y, w, h, 2);
+    return 0;
+}
+
+/* write(2) で書く（mmap を使わないプログラム用）。書いた行を装置へ出す */
+long rv_fbx_write(uint64_t off, uintptr_t ubuf, size_t len)
+{
+    extern int rv_user_copy_in(void *dst, uintptr_t uva, size_t len);
+    unsigned long size = rv_fbx_size();
+
+    if (gpu_base == 0) {
+        return -19;
+    }
+    if (off >= size) {
+        return 0;
+    }
+    if (len > size - off) {
+        len = (size_t)(size - off);
+    }
+    if (rv_user_copy_in((uint8_t *)scr + off, ubuf, len) != 0) {
+        return -14;                                     /* EFAULT */
+    }
+    rv_fbx_flush(0, (unsigned)(off / (SCR_W * 4)), SCR_W,
+                 (unsigned)((off + len + SCR_W * 4 - 1) / (SCR_W * 4)) - (unsigned)(off / (SCR_W * 4)));
+    return (long)len;
+}
+
+/* /dev/fb0 を mmap するための、画面の idx ページ目（範囲の外は NULL） */
+void *rv_fb_page(unsigned idx)
+{
+    if (gpu_base == 0 || (unsigned long)idx * 4096UL >= FB_BYTES) {
+        return NULL;
+    }
+    return fb + (unsigned long)idx * 4096UL;
+}
+
+/* mmap されている間だけ、一定の間隔で画面全体を「描き直した」と知らせる（mmap への書き込みは write を通らないので）。
+   自前の設計: 本物の Linux の fbdev は画面の更新が常にハードウェア直結なので、その代わり */
+static volatile int fb_maps;
+static ID fb_task;
+
+static void fb_refresh_task(INT stacd, void *exinf)
+{
+    (void)stacd; (void)exinf;
+    for (;;) {
+        if (fb_maps > 0) {
+            desktop_app_damage(0, FB_H);
+        }
+        tk_dly_tsk(30);
+    }
+}
+
+void rv_fb_map_inc(void)
+{
+    T_CTSK c;
+    tk_dis_dsp();
+    fb_maps++;
+    tk_ena_dsp();
+    if (fb_task == 0) {
+        memset(&c, 0, sizeof c);
+        c.tskatr = TA_HLNG | TA_RNG0;
+        c.itskpri = 20;
+        c.stksz = 4096;
+        c.task = (FP)fb_refresh_task;
+        fb_task = tk_cre_tsk(&c);
+        if (fb_task > 0) {
+            tk_sta_tsk(fb_task, 0);
+        } else {
+            fb_task = 0;
+        }
+    }
+}
+
+void rv_fb_map_dec(void)
+{
+    tk_dis_dsp();
+    if (fb_maps > 0) {
+        fb_maps--;
+    }
+    tk_ena_dsp();
+}
+
+int rv_fb_map_count(void)
+{
+    return fb_maps;
 }
 
 /* テスト用: 点の色（0xRRGGBB） */

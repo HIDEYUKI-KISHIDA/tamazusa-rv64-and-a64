@@ -501,6 +501,20 @@ long rv_run_user_frame_in_space(uint64_t satp, const uint64_t *frame)
     return r;
 }
 
+/* スレッドの終了処理用: 空間 satp を一時的に使う（CHILD_CLEARTID の書き込みと futex の起こし）。
+ * 「入る」と「戻る」は組にして使う。タスクが U-mode から戻った（kernel の空間に戻った）後に呼ぶ */
+void rv_user_space_enter(uint64_t satp)
+{
+    ctxtsk->tskctxb.uatb = (void *)(uintptr_t)satp;
+    rv_mmu_switch(satp);
+}
+
+void rv_user_space_leave(void)
+{
+    ctxtsk->tskctxb.uatb = NULL;
+    rv_mmu_switch(rv_kernel_satp);
+}
+
 /* execve: 実行中のタスクの空間を入れ替える（切り替えて戻ってきたときもこの空間になる） */
 void rv_set_current_space(uint64_t satp)
 {

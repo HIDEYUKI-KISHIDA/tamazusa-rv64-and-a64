@@ -34,7 +34,8 @@
 
 #define ATTR_NORMAL 0                   /* MAIR の 0 番: Normal、Write-Back */
 #define ATTR_DEVICE 1                   /* MAIR の 1 番: Device-nGnRnE */
-#define MAIR_VALUE  (0xFFUL | (0x00UL << 8))
+#define ATTR_NOCACHE 2                  /* MAIR の 2 番: Normal、キャッシュしない */
+#define MAIR_VALUE  (0xFFUL | (0x00UL << 8) | (0x44UL << 16))
 
 /* T0SZ = T1SZ = 25（39 ビット）、4KiB、内側共有、Write-Back、物理アドレス 40 ビット */
 #define TCR_VALUE   ((25UL << 0) | (1UL << 8) | (1UL << 10) | (3UL << 12) | (0UL << 14) | \
@@ -140,6 +141,22 @@ void rv_mmu_init(void)
     }
     pt_ram_l2[L2_IDX(probe_mega)] = table(pt_probe_l3);
 
+#ifdef BOARD_A733
+    /* BL31（安全な側の持ち物。デバイスツリーの reserved-memory: 0x4800_0000 から 16MiB）は写さない。
+     * 普通のメモリとして写すと、CPU の先読みが触るおそれがある */
+    for (i = L2_IDX(0x48000000UL); i < L2_IDX(0x49000000UL); i++) {
+        pt_ram_l2[i] = 0;
+    }
+    /* USB の装置（DMA）はキャッシュを見ないので、そのためのメモリはキャッシュしないで写す */
+    {
+        extern char __usb_nc_start[];
+        uintptr_t nc = (uintptr_t)__usb_nc_start;
+
+        pt_ram_l2[L2_IDX(nc)] = (nc & PA_MASK) | D_BLOCK | D_ATTR(ATTR_NOCACHE) | D_SH_INNER | D_AF |
+                                D_PXN | D_UXN;
+    }
+#endif
+
     /* ユーザー領域（0〜1GiB の表の中の 0x0040_0000） */
     pt_root[L1_IDX(USER_VA_BASE)] = table(pt_user_l2);
     pt_user_l2[L2_IDX(USER_VA_BASE)] = table(pt_user_l3);
@@ -156,8 +173,33 @@ void rv_mmu_init(void)
     pt_hi_root[L1_IDX(RV_IO_HIGH_BASE) + 1] = (0x40000000UL & PA_MASK) | D_BLOCK | D_ATTR(ATTR_DEVICE) | D_AF |
                                               D_PXN | D_UXN;
 
+#ifdef BOARD_A733
+    /* U-Boot の画面メモリは 2GiB より上にある（fbcon.c）。装置と同じ形で、高いアドレスから触れるようにする */
+    pt_hi_root[L1_IDX(RV_IO_HIGH_BASE) + 2] = (0x80000000UL & PA_MASK) | D_BLOCK | D_ATTR(ATTR_DEVICE) | D_AF |
+                                              D_PXN | D_UXN;
+    pt_hi_root[L1_IDX(RV_IO_HIGH_BASE) + 3] = (0xC0000000UL & PA_MASK) | D_BLOCK | D_ATTR(ATTR_DEVICE) | D_AF |
+                                              D_PXN | D_UXN;
+#endif
+
     rv_kernel_satp = (uint64_t)(uintptr_t)pt_root;
     asm volatile("dsb sy" ::: "memory");
+#ifdef BOARD_A733
+    {
+        /* ここまで書いたもの（.data・BSS・ページ表・スタック）はキャッシュを通っていない。U-Boot の頃の
+         * 古い写しが残っていると、キャッシュを入れたあとそちらが見えるので、捨てる（Linux の arm64 の
+         * 起動と同じ考え。U-Boot は読み込んだ Image をメモリまで書き出してから渡す） */
+        extern char __data_start[], knl_kernel_stack_top[];
+        uintptr_t a, line;
+        uint64_t ctr;
+
+        asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+        line = 4UL << ((ctr >> 16) & 15);
+        for (a = (uintptr_t)__data_start & ~(line - 1); a < (uintptr_t)knl_kernel_stack_top; a += line) {
+            asm volatile("dc ivac, %0" :: "r"(a) : "memory");
+        }
+        asm volatile("dsb sy" ::: "memory");
+    }
+#endif
     asm volatile("msr mair_el1, %0" :: "r"(MAIR_VALUE));
     asm volatile("msr tcr_el1, %0" :: "r"(TCR_VALUE));
     asm volatile("msr ttbr0_el1, %0" :: "r"(rv_kernel_satp));
@@ -168,6 +210,8 @@ void rv_mmu_init(void)
 
     asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
     sctlr |= (1UL << 0) | (1UL << 2) | (1UL << 12);     /* M・C・I */
+    sctlr |= (1UL << 15) | (1UL << 26);                 /* UCT・UCI: ユーザーが CTR_EL0 を読み、キャッシュ操作(ic ivau など)をできる。
+                                                           Linux も同じ。libgcc の __clear_cache が使う */
     asm volatile("msr sctlr_el1, %0\n\tisb" :: "r"(sctlr) : "memory");
 
     rv_io_offset = RV_IO_HIGH_BASE;     /* これ以降、装置は高いアドレスから触る */
