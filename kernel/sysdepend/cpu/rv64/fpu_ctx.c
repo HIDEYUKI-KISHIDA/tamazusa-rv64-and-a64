@@ -122,6 +122,7 @@ static void v_store(struct v_area *a)
         : "=r"(a->vl), "=r"(a->vtype), "=r"(a->vstart), "=r"(a->vcsr));
     asm volatile(
         ".option push\n.option arch, +v\n"
+        "csrwi vstart, 0\n"
         "vs8r.v v0, (%0)\n add %0, %0, %1\n"
         "vs8r.v v8, (%0)\n add %0, %0, %1\n"
         "vs8r.v v16, (%0)\n add %0, %0, %1\n"
@@ -135,6 +136,7 @@ static void v_load(const struct v_area *a)
     const uint8_t *p = a->v;
     asm volatile(
         ".option push\n.option arch, +v\n"
+        "csrwi vstart, 0\n"
         "vl8re8.v v0, (%0)\n add %0, %0, %1\n"
         "vl8re8.v v8, (%0)\n add %0, %0, %1\n"
         "vl8re8.v v16, (%0)\n add %0, %0, %1\n"
